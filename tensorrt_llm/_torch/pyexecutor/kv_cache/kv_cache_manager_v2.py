@@ -11503,6 +11503,20 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
+        # Batched path (native core): collect every per-request resize and issue
+        # them through one nanobind call = one GIL hand-off + one API lock per
+        # step instead of one per generation request. The pure-Python core has no
+        # resize_many and keeps the scalar loop.
+        # TLLM_KV_V2_BATCHED_CALLS=0 forces the scalar per-request loop (A/B knob).
+        resize_many = (
+            getattr(getattr(self, "impl", None), "resize_many", None)
+            if os.environ.get("TLLM_KV_V2_BATCHED_CALLS", "1") != "0"
+            else None
+        )
+        batch_caches: list = []
+        batch_caps: list = []
+        batch_hists: list = []
+        batch_reqs: list = []
         for req in scheduled_batch.generation_requests:
             if req.py_request_id not in self.kv_cache_map:
                 continue
@@ -11550,18 +11564,44 @@ class KVCacheManagerV2(BaseResourceManager):
             else:
                 new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
-            success = kv_cache.resize(new_capacity, history_length)
-            if not success:
-                raise ValueError(
-                    f"Failed to resize KV cache for request {req.py_request_id} "
-                    f"to capacity {new_capacity} and history length "
-                    f"{history_length} tokens at generation update"
-                )
-            # Inline check: without a lender this per-request hot path makes no extra call.
-            if new_capacity is not None and self._sharing is not None:
-                self._after_shrink(req.py_request_id, kv_cache)
-            self._allocated_draft_lens.pop(req.py_request_id, None)
-            self.try_commit_generation_blocks(req)
+            if resize_many is not None:
+                batch_caches.append(kv_cache)
+                batch_caps.append(new_capacity)
+                batch_hists.append(history_length)
+                batch_reqs.append(req)
+            else:
+                success = kv_cache.resize(new_capacity, history_length)
+                if not success:
+                    raise ValueError(
+                        f"Failed to resize KV cache for request {req.py_request_id} "
+                        f"to capacity {new_capacity} and history length "
+                        f"{history_length} tokens at generation update"
+                    )
+                if new_capacity is not None and self._sharing is not None:
+                    self._after_shrink(req.py_request_id, kv_cache)
+                self._allocated_draft_lens.pop(req.py_request_id, None)
+                self.try_commit_generation_blocks(req)
+        if batch_caches:
+            try:
+                results = resize_many(batch_caches, batch_caps, batch_hists)
+            except TypeError:
+                results = [
+                    kv_cache.resize(cap, hist)
+                    for kv_cache, cap, hist in zip(batch_caches, batch_caps, batch_hists)
+                ]
+            for ok, req, kv_cache, cap, hist in zip(
+                results, batch_reqs, batch_caches, batch_caps, batch_hists
+            ):
+                if not ok:
+                    raise ValueError(
+                        f"Failed to resize KV cache for request {req.py_request_id} "
+                        f"to capacity {cap} and history length "
+                        f"{hist} tokens at generation update"
+                    )
+                if cap is not None and self._sharing is not None:
+                    self._after_shrink(req.py_request_id, kv_cache)
+                self._allocated_draft_lens.pop(req.py_request_id, None)
+                self.try_commit_generation_blocks(req)
 
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),

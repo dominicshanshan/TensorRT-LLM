@@ -360,6 +360,15 @@ public:
     //! describes nothing. The smallest bound across sparse life cycles when several differ.
     [[nodiscard]] std::optional<int> maxInputLength() const;
 
+    // Called by KvCacheManager::clearReusableBlocks() for caches still open across a
+    // reset of the reuse tree (weight refit with requests in flight): stop committing so
+    // the cache never re-registers its pre-reset tree blocks as reusable. Only
+    // ALLOWED changes (to VIRTUAL_STOP, the state the commit path already uses when it
+    // cannot commit), and leaving ALLOWED releases the out-of-window SWA pages that were
+    // held only for a commit, as every other exit from ALLOWED does. Caller holds the
+    // manager API lock.
+    void markReuseStateStale();
+
     // Convenience: set only capacity.
     void setCapacity(int capacity);
     //! Convenience: set only history length. Pending OPTIONAL recovery requires an explicit resize().

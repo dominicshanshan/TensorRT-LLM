@@ -1314,6 +1314,9 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
                         snapshot_points.add(offset)
                 for offset in state_config.additional_snapshot_offsets_from_end:
                     point = request.prompt_len - offset
+                    if offset > 0:
+                        tokens_per_block = getattr(self, "tokens_per_block", 1)
+                        point = (point // tokens_per_block) * tokens_per_block
                     if point > 0:
                         snapshot_points.add(point)
             request.expect_snapshot_points = sorted(snapshot_points)

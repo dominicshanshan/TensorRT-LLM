@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 from dataclasses import replace
 from typing import (
@@ -1539,7 +1540,38 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             if n > 0 and self._is_steady_state_index_batch(requests):
                 return
         self._host_state_indices.zero_()
-        if n > 0:
+        get_many = (
+            getattr(getattr(self, "impl", None), "get_ssm_block_base_indices", None)
+            if os.environ.get("TLLM_KV_V2_BATCHED_CALLS", "1") != "0"
+            else None
+        )
+        if n > 0 and get_many is not None:
+            # Native core: one nanobind call fills the pinned host buffer in
+            # place (no per-request GIL hand-off, no per-element tensor
+            # __setitem__ of ~3-5 us each).
+            caches = []
+            for req in requests:
+                kv_cache = self.kv_cache_map.get(req.py_request_id)
+                if kv_cache is None:
+                    raise RuntimeError(f"Missing V2 KV cache for request {req.py_request_id}")
+                caches.append(kv_cache)
+            host_view = self._host_state_indices[:n].numpy()
+            try:
+                get_many(caches, self.ssm_layer_group_id, host_view)
+            except TypeError:
+                # Not native KV cache objects (test doubles / Python core):
+                # scalar path.
+                for i, kv_cache in enumerate(caches):
+                    host_view[i] = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
+            bad = int((host_view < 0).sum())
+            if bad:
+                for req, base_index in zip(requests, host_view.tolist()):
+                    if base_index < 0:
+                        raise RuntimeError(
+                            f"Invalid SSM state block index {base_index} for "
+                            f"request {req.py_request_id}"
+                        )
+        elif n > 0:
             for i, req in enumerate(requests):
                 kv_cache = self.kv_cache_map.get(req.py_request_id)
                 if kv_cache is None:
