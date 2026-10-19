@@ -214,6 +214,9 @@ l0_b200:
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b200.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
+  # Nemotron-H family ops (Mamba2 conv / scan / state update, gated grouped norm, the BF16
+  # targets' MoE and low-M GEMM): certified on sm_100 only.
+  - unittest/_torch/modeling_v2/models/nemotron_h/ops TIMEOUT (60)
   # KDA runtime state-pool coverage.
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
   # GPU KDA disagg transfer + peer-validation (cpu_only cases skipped by the
