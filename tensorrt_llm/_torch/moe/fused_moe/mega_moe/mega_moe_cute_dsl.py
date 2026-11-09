@@ -2347,6 +2347,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         topk_idx and topk_weights are this bucket's launch buffers, whose cute
         views the op may then reuse. ``before_launch`` is
         ``MoERunContext.before_launch``, issued right before the op.
+
+        With a bf16 ``output_dtype`` the result is a view of
+        ``combine_output``, which the next launch in this bucket rewrites (at
+        EP > 1 a launch of any layer with the same layout, as they share the
+        symmetric region): consume or copy it first (``FusedCommMoEScheduler``
+        class invariant 10).
         """
         generation_tensor = (
             replica_plan.ready_generation_tensor if replica_plan is not None else None
