@@ -104,6 +104,8 @@ l0_b300:
   # their kernels are the sm_100f ones SM100 and SM103 share. CUTLASS, and the SM-agnostic
   # checks that pre-merge runs on B200 or H100, run here post-merge.
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py -k "not cutlass or routed_config_preserves or degrading_to_cutlass"
+  # Unquantized BF16 MegaMoE CuteDSL on SM103.
+  - unittest/_torch/moe/test_megamoe_cute_dsl_bf16.py -k "ep1 or cutlass"
   # Two of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
