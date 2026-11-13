@@ -74,7 +74,10 @@ class _Rank:
     def _send_kv_async(self, requests):
         self.calls.append("send_kv_async")
 
-    def _emit_first_token_responses(self, scheduled_requests):
+    def _take_capturable_guided_failures(self, batch):
+        return []  # no capturable guided decoder on this rank
+
+    def _emit_first_token_responses(self, scheduled_requests, skip_request_ids=None):
         self.calls.append("first_token")
         self.gathers += 1
 

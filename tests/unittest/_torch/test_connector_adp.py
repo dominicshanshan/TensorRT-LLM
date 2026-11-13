@@ -61,6 +61,9 @@ def _request(request_id: int, *, dummy: bool = False) -> MagicMock:
     req.context_current_position = 0
     req.context_remaining_length = 8
     req.context_chunk_size = 8
+    # Plain ints: the ADP rank state rides the int64 allgather, which sums these.
+    req.py_orig_prompt_len = 8
+    req.cached_tokens = 0
     req.get_tokens.return_value = list(range(8))
     req.py_draft_tokens = []
     req.kv_cache_retention_config = None
@@ -1391,6 +1394,9 @@ def test_control_drain_keeps_owner_collectives_aligned(loading_rank: int) -> Non
         executor._disable_mpi = False
         executor.waiting_queue = MagicMock()
         executor.waiting_queue.__len__.return_value = 0
+        # The drain gate tests the queue's truthiness; real waiting queues
+        # define __bool__ as len() > 0, a MagicMock defaults to True.
+        executor.waiting_queue.__bool__.return_value = False
         executor.enable_iter_perf_stats = False
         executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
         executor._enable_non_overlap_adp_forward_intent = True

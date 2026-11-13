@@ -44,7 +44,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.executor_request_queue.get_from_request_queue = Mock(return_value=list(queued_items))
     stub.request_broadcaster = Mock()
     # Echo rank 0's requests back, mirroring a world broadcast.
-    stub.request_broadcaster.broadcast = Mock(side_effect=lambda reqs, **kw: (list(reqs), None))
+    stub.request_broadcaster.broadcast = Mock(side_effect=lambda reqs, **kw: list(reqs))
     stub._handle_special_queue_items = Mock(side_effect=lambda reqs: reqs)
     # No KV-cache transceiver: the idle wait is unbounded (MPI) or the Ray
     # heartbeat; tests for the transfer-bounded idle wait set these.
@@ -55,6 +55,8 @@ def _make_stub_executor(rank=0, queued_items=None):
     # No KV connector attached.
     stub.kv_connector_manager = None
     stub._has_pending_connector_transfers = lambda: False
+    # Not a disaggregated generation server: no receives awaiting retirement.
+    stub.disagg = SimpleNamespace(has_retiring_gen_receives=False)
     return stub
 
 
@@ -86,7 +88,7 @@ def test_busy_positive_hint_skips_probe_but_fetches():
     _fetch(stub, waiting_queue, total_num_active_requests=4, new_requests_hint=2)
 
     stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
-        datetime.timedelta(0)
+        datetime.timedelta(0), wait_for_batch=True
     )
     stub.request_broadcaster.broadcast.assert_called_once()
     assert stub.request_broadcaster.broadcast.call_args.kwargs["known_nonempty"] is True
@@ -112,7 +114,9 @@ def test_idle_ignores_hint_and_keeps_blocking_probe():
     _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=0)
 
     # Idle path: the hint must not skip the (blocking) fetch/probe wake path.
-    stub.executor_request_queue.get_from_request_queue.assert_called_once_with(None)
+    stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
+        None, wait_for_batch=True
+    )
     stub.request_broadcaster.broadcast.assert_called_once()
     assert stub.request_broadcaster.broadcast.call_args.kwargs["known_nonempty"] is False
 
@@ -145,7 +149,7 @@ def test_busy_zero_hint_with_connector_still_fetches():
     _fetch(stub, waiting_queue, total_num_active_requests=4, new_requests_hint=0)
 
     stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
-        datetime.timedelta(0)
+        datetime.timedelta(0), wait_for_batch=True
     )
     stub.kv_connector_manager.take_finished_prefix_loads.assert_called_once_with()
     assert stub.request_broadcaster.broadcast.call_args.kwargs["known_nonempty"] is False
@@ -185,7 +189,7 @@ def test_idle_with_tracked_context_transfer_polls_instead_of_blocking():
     _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=None)
 
     stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
-        datetime.timedelta(milliseconds=5000)
+        datetime.timedelta(milliseconds=5000), wait_for_batch=True
     )
     assert stub.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is True
 
@@ -206,5 +210,5 @@ def test_idle_transfer_poll_is_tp_wide_under_attention_dp():
     stub.dist.tp_allreduce.assert_called_once()
     assert stub.dist.tp_allreduce.call_args.args[0] == 0
     stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
-        datetime.timedelta(milliseconds=5000)
+        datetime.timedelta(milliseconds=5000), wait_for_batch=True
     )

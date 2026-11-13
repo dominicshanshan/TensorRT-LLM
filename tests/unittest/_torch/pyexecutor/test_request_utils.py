@@ -948,14 +948,13 @@ def test_request_broadcaster_known_nonempty_skips_count_probe():
     broadcaster._broadcast_request_count = probe
     items = [_make_broadcast_item(1), _make_broadcast_item(2)]
 
-    probed_requests, probed_py_objects = broadcaster.broadcast(items)
+    probed_requests = broadcaster.broadcast(items)
     assert probe.call_count == 1
     assert probed_requests == items
 
-    hinted_requests, hinted_py_objects = broadcaster.broadcast(items, known_nonempty=True)
+    hinted_requests = broadcaster.broadcast(items, known_nonempty=True)
     assert probe.call_count == 1  # probe skipped
     assert hinted_requests == probed_requests
-    assert hinted_py_objects == probed_py_objects
 
 
 def test_request_broadcaster_empty_probing_path_unchanged():
@@ -964,10 +963,9 @@ def test_request_broadcaster_empty_probing_path_unchanged():
     dist.world_size = 1
     broadcaster = RequestBroadcaster(dist, MagicMock())
 
-    new_requests, py_request_objects = broadcaster.broadcast([])
+    new_requests = broadcaster.broadcast([])
 
     assert new_requests == []
-    assert py_request_objects is None
 
 
 class _SingleRoundDist:
@@ -1096,11 +1094,11 @@ def test_single_round_known_nonempty_still_skips_straight_to_payload():
     broadcaster = RequestBroadcaster(dist, MagicMock())
     items = [_make_broadcast_item(1)]
 
-    new_requests, py_request_objects = broadcaster.broadcast(items, known_nonempty=True)
+    new_requests = broadcaster.broadcast(items, known_nonempty=True)
 
     assert new_requests == items
     assert [kind for kind, *_ in dist.calls] == ["broadcast"]
-    assert dist.calls[0][1] == (items, py_request_objects)
+    assert dist.calls[0][1] == items
 
 
 def test_merge_helix_requests_with_padding():

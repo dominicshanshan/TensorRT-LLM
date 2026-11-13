@@ -1805,7 +1805,9 @@ def test_pending_receive_retirement_keeps_idle_fetch_and_shutdown_live(
     executor._fetch_and_enqueue_requests(executor.waiting_queue, 0)
 
     assert queue.empty()
-    executor.request_broadcaster.broadcast.assert_called_once_with([], prefer_cpu=False)
+    executor.request_broadcaster.broadcast.assert_called_once_with(
+        [], known_nonempty=False, prefer_cpu=False
+    )
     executor.disagg.poll_gen_transfers()
     executor.resource_manager.free_resources.assert_not_called()
     assert executor.disagg._retiring_gen_receives == {1: request}
@@ -1859,7 +1861,9 @@ def test_shutdown_without_retirement_skips_batch_wait(
     monkeypatch.setattr(queue, "get", nonblocking_get)
     assert executor.should_stop_processing
     executor._fetch_and_enqueue_requests(executor.waiting_queue, 0)
-    executor.request_broadcaster.broadcast.assert_called_once_with([], prefer_cpu=False)
+    executor.request_broadcaster.broadcast.assert_called_once_with(
+        [], known_nonempty=False, prefer_cpu=False
+    )
 
 
 def test_adp_receive_retirement_snapshot_keeps_empty_peer_live(
