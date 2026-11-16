@@ -1366,7 +1366,12 @@ def _megamoe_problem_key(
 
 
 def _megamoe_problem_key_quant_kind(problem_key: Tuple) -> str:
-    """The ``quant_kind`` a ``_megamoe_problem_key`` was built for."""
+    """The ``quant_kind`` a ``_megamoe_problem_key`` was built for.
+
+    Appended past index 17 only for a kind other than nvfp4 (or a non-gated activation),
+    possibly after ``ready_generation_from_device``; callers may also append their own tags
+    or shared-expert tuples, so only a known quant-kind string counts.
+    """
     for tok in problem_key[18:]:
         if isinstance(tok, str) and tok in _MEGAMOE_OPERAND_FORMATS:
             return tok
