@@ -81,12 +81,32 @@ _BF16_BLOCK_REUSE_ENVS = {
 }
 # The layouts whose targets take an in-flight weight update (bucketed partial loads into their own
 # tensors, derived copies refreshed in place), and the MoE backends whose leaf takes one in place:
-# CUTLASS (AUTO resolves to it) and MegaMoE. TRTLLM's BF16 leaf re-stages every routed expert
-# during an update instead. The other layouts load a whole checkpoint only.
+# CUTLASS (AUTO resolves to it), MegaMoE and TRTLLM. The other layouts load a whole checkpoint only.
 _BF16_REFIT_MOE_BACKENDS = {
-    _BF16_DEP16: frozenset({"AUTO", "CUTLASS", "MEGAMOE_CUTEDSL"}),
-    _BF16_DEP32: frozenset({"AUTO", "CUTLASS", "MEGAMOE_CUTEDSL"}),
+    _BF16_DEP16: frozenset({"AUTO", "CUTLASS", "MEGAMOE_CUTEDSL", "TRTLLM"}),
+    _BF16_DEP32: frozenset({"AUTO", "CUTLASS", "MEGAMOE_CUTEDSL", "TRTLLM"}),
 }
+
+#: TRTLLM's BF16 leaf converts each routed expert of a non-gated activation (Ultra's Relu2) straight
+#: into its kernel-layout tensors as an update feeds it, and an expert the update does not feed
+#: keeps its weights. Set to 0, the leaf re-stages every routed expert in the checkpoint layout
+#: instead (a second copy of the rank's experts, and an unfed expert left uninitialized), which the
+#: targets refuse.
+TRTLLM_INPLACE_REFIT_ENV = "TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT"
+
+
+def trtllm_moe_refits_in_place() -> bool:
+    """Whether the TRTLLM BF16 MoE leaf takes a weight update in place (see
+    TRTLLM_INPLACE_REFIT_ENV)."""
+    return os.environ.get(TRTLLM_INPLACE_REFIT_ENV, "1") != "0"
+
+
+def _refit_moe_backends(layout: tuple) -> Optional[frozenset]:
+    """The MoE backends an RL engine may run `layout`'s target on, or None for no weight updates."""
+    backends = _BF16_REFIT_MOE_BACKENDS.get(layout)
+    if backends is not None and not trtllm_moe_refits_in_place():
+        backends = backends - {"TRTLLM"}
+    return backends
 
 # The KV cache algorithms each BF16 layout was gated with (None: the checkpoint's bf16).
 _BF16_KV_ALGOS = {
@@ -287,7 +307,7 @@ def route(
         )
     if (llm_args.max_beam_width or 1) != 1:
         raise NoTarget(f"max_beam_width={llm_args.max_beam_width}; beam search is not implemented")
-    refit_backends = None if nvfp4 else _BF16_REFIT_MOE_BACKENDS.get(layout)
+    refit_backends = None if nvfp4 else _refit_moe_backends(layout)
     if llm_args.ray_worker_extension_cls is not None and refit_backends is None:
         # The RL weight-sync extensions (llmapi/rlhf_utils.py) are the engine's only in-flight
         # weight update; refusing here keeps an RL engine off a target that cannot take one,
@@ -340,15 +360,16 @@ def route(
             f"{split}; the target runs its routed experts on {served}"
         )
     if llm_args.ray_worker_extension_cls is not None and requested not in refit_backends:
-        # TRTLLM's BF16 leaf re-registers every routed expert in its load layout at
-        # pre_reload_weights: a second copy of this rank's experts (about 60 GiB per rank on dep16,
-        # 30 GiB on dep32) and, after the update, uninitialized values for an expert it did not feed.
+        # With TRTLLM_INPLACE_REFIT_ENV=0 TRTLLM's BF16 leaf re-registers every routed expert in its
+        # load layout at pre_reload_weights: a second copy of this rank's experts (about 60 GiB per
+        # rank on dep16, 30 GiB on dep32) and, after the update, uninitialized values for an expert
+        # it did not feed.
         raise NoTarget(
             f"ray_worker_extension_cls={llm_args.ray_worker_extension_cls!r} with "
-            f"moe_config.backend={model_config.moe_backend_requested!r}: that MoE leaf re-stages "
-            "every routed expert during an in-flight weight update (a second copy of this rank's "
-            "experts); the target takes weight updates on "
-            f"{', '.join(sorted(refit_backends - {'AUTO'}))}"
+            f"moe_config.backend={model_config.moe_backend_requested!r} and "
+            f"{TRTLLM_INPLACE_REFIT_ENV}=0: that MoE leaf re-stages every routed expert during an "
+            "in-flight weight update (a second copy of this rank's experts); the target takes "
+            f"weight updates on {', '.join(sorted(refit_backends - {'AUTO'}))}"
         )
     if str(llm_args.prefill_cuda_graph_backend.value) == "piecewise":
         raise NoTarget(

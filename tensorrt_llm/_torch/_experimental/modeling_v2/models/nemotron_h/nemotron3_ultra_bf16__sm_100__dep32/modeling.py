@@ -125,6 +125,7 @@ from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
+from ..routing import TRTLLM_INPLACE_REFIT_ENV, trtllm_moe_refits_in_place
 from . import weights as _weights
 
 # The certification is per GPU architecture: this code was gated on sm_100 only.
@@ -526,13 +527,15 @@ class NemotronUltraBf16Dep32ModelingV2(DecoderModel):
         the record an aborted one left).
 
         The module walk reaches this before the engine MoE layers' own hooks. TRTLLM's BF16
-        leaf would re-stage every routed expert there (a second copy of this rank's experts,
-        and an expert the update does not feed left uninitialized), so it is refused before
-        any buffer moves, as route() refuses an RL engine on it."""
-        if self.dims.engine_moe == "TRTLLM":
+        leaf refits the Relu2 experts in place unless TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT=0 makes
+        it re-stage every routed expert there (a second copy of this rank's experts, and an
+        expert the update does not feed left uninitialized); that is refused before any buffer
+        moves, as route() refuses an RL engine on it."""
+        if self.dims.engine_moe == "TRTLLM" and not trtllm_moe_refits_in_place():
             raise NotImplementedError(
                 "nemotron3_ultra_bf16__sm_100__dep32: weight updates on moe_config.backend=TRTLLM "
-                "re-stage every routed expert; build RL engines on CUTLASS or MEGAMOE_CUTEDSL"
+                f"with {TRTLLM_INPLACE_REFIT_ENV}=0 re-stage every routed expert; unset it or "
+                "build RL engines on CUTLASS or MEGAMOE_CUTEDSL"
             )
         self._refit_fed = set()
 

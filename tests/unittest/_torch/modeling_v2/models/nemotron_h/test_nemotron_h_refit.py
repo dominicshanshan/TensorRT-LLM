@@ -316,14 +316,27 @@ def test_a_sync_reports_the_tensors_it_left_stale(target, rank, monkeypatch):
 
 
 @pytest.mark.parametrize("target", TARGETS)
-def test_weight_updates_refuse_the_trtllm_moe_leaf(target):
-    """TRTLLM's BF16 leaf would re-stage every routed expert; the core refuses before the MoE
-    layers' hooks run (route() refuses an RL engine on it at build)."""
+def test_weight_updates_take_the_trtllm_moe_leaf(target, monkeypatch):
+    """TRTLLM's BF16 leaf refits the Relu2 experts in place, so the core starts an update on it."""
+    monkeypatch.delenv("TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT", raising=False)
     W, ranks = _weights(target), TARGETS[target]
     core = _Core(W, ranks, 0, backend="TRTLLM")
     _bind_refit_hooks(target, core)
-    with pytest.raises(NotImplementedError, match="TRTLLM"):
+    core.pre_reload_weights()
+    assert core._refit_fed == set()
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_weight_updates_refuse_a_restaging_trtllm_moe_leaf(target, monkeypatch):
+    """With TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT=0 the leaf would re-stage every routed expert; the
+    core refuses before the MoE layers' hooks run (route() refuses an RL engine on it at build)."""
+    monkeypatch.setenv("TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT", "0")
+    W, ranks = _weights(target), TARGETS[target]
+    core = _Core(W, ranks, 0, backend="TRTLLM")
+    _bind_refit_hooks(target, core)
+    with pytest.raises(NotImplementedError, match="TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT=0"):
         core.pre_reload_weights()
+    assert core._refit_fed is None
 
 
 @pytest.mark.parametrize("target", TARGETS)
