@@ -610,20 +610,27 @@ _DEP_LAYOUTS = pytest.mark.parametrize(
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
-@pytest.mark.parametrize("backend", ["AUTO", "CUTLASS", "MEGAMOE_CUTEDSL"])
+@pytest.mark.parametrize("backend", ["AUTO", "CUTLASS", "MEGAMOE_CUTEDSL", "TRTLLM"])
 @_DEP_LAYOUTS
-def test_ultra_bf16_dep_targets_take_in_flight_weight_updates(mapping, target, backend, mode):
-    """dep16 and dep32 load a weight update's buckets in place, and so do the CUTLASS and MegaMoE
-    leaves of the engine MoE layer: an RL engine keeps the target."""
+def test_ultra_bf16_dep_targets_take_in_flight_weight_updates(
+    mapping, target, backend, mode, monkeypatch
+):
+    """dep16 and dep32 load a weight update's buckets in place, and so do the CUTLASS, MegaMoE and
+    TRTLLM (Relu2 in place) leaves of the engine MoE layer: an RL engine keeps the target."""
+    monkeypatch.delenv("TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT", raising=False)
     config = replace(_model_config(_ultra_bf16_config(), **mapping), moe_backend_requested=backend)
     llm_args = _llm_args(mode, **_RL_WEIGHT_SYNC)
     assert _qualified(modeling_v2_resolve(config, llm_args)) == target
 
 
 @_DEP_LAYOUTS
-def test_ultra_bf16_dep_targets_refuse_weight_updates_on_trtllm_moe(mapping, target):
-    """TRTLLM's BF16 leaf re-stages every routed expert during a weight update, so an RL engine on
-    it keeps the built-in model in auto and fails at build in require."""
+def test_ultra_bf16_dep_targets_refuse_weight_updates_on_restaging_trtllm_moe(
+    mapping, target, monkeypatch
+):
+    """With TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT=0 TRTLLM's BF16 leaf re-stages every routed expert
+    during a weight update, so an RL engine on it keeps the built-in model in auto and fails at
+    build in require."""
+    monkeypatch.setenv("TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT", "0")
     config = replace(_model_config(_ultra_bf16_config(), **mapping), moe_backend_requested="TRTLLM")
     _refused(config, "re-stages every routed expert", **_RL_WEIGHT_SYNC)
     # The same layout and backend without the weight-sync extension still run the target.
