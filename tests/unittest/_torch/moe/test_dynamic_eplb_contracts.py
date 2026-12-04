@@ -2131,7 +2131,7 @@ def _autotune_helpers(torch):
         "_check_megamoe_quant_kind",
         "_megamoe_tactic_with_mma_tile_k",
     }
-    classes = {"_MegaMoEOperandFormat"}
+    classes = {"_MegaMoEOperandFormat", "_MegaMoEExpertActivation"}
     constants = {
         "MEGAMOE_TUNING_OP_PREFIX",
         "_NVFP4_BLOCK_SIZE",
@@ -2174,6 +2174,7 @@ def _autotune_helpers(torch):
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_EXPERT",
         "_WEIGHT_EVICT_FIRST_MAX_ROWS_PER_RANK",
         "_MEGAMOE_OPERAND_FORMATS",
+        "_MEGAMOE_EXPERT_ACTIVATIONS",
         "_BF16_MMA_TILE_K",
     }
     tree = ast.parse(source.read_text())
@@ -2197,6 +2198,7 @@ def _autotune_helpers(torch):
         "Any": Any,
         "Dict": Dict,
         "NamedTuple": NamedTuple,
+        "ActivationType": SimpleNamespace(Swiglu=3, SwigluBias=6, SiTu=8, Relu2=2),
         "logger": SimpleNamespace(debug=lambda *args: None),
     }
     exec(
