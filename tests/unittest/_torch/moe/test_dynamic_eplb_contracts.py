@@ -2204,6 +2204,7 @@ def _autotune_helpers(torch):
         "Any": Any,
         "Dict": Dict,
         "NamedTuple": NamedTuple,
+        "ActivationType": SimpleNamespace(Swiglu=3, SwigluBias=6, SiTu=8, Relu2=2),
         "logger": SimpleNamespace(debug=lambda *args: None),
     }
     exec(
