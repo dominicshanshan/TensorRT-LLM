@@ -870,13 +870,12 @@ def test_megamoe_bf16_cpu_buffer_layout_and_tactics():
             # The same space, at the BF16 tile K.
             assert len(bf16) == len(nvfp4)
             assert {tuple(tactic[0]) for tactic in bf16} <= {(256, 256, 64), (256, 128, 64)}
-            # The load-balanced space adds only token_tile READY, which is NVFP4-only.
-            assert (
-                megamoe_op.enumerate_megamoe_candidate_tactics(
-                    num_tokens, sm_version=sm, quant_kind="bf16", load_balance=True
-                )
-                == bf16
+            # The load-balanced space never adds token_tile READY (NVFP4-only) for BF16.
+            bf16_lb = megamoe_op.enumerate_megamoe_candidate_tactics(
+                num_tokens, sm_version=sm, quant_kind="bf16", load_balance=True
             )
+            assert set(bf16) <= set(bf16_lb)
+            assert not any(tactic[10] == "token_tile" for tactic in bf16_lb)
             for combine_format in ("bf16", "32e4m3xe8m0"):
                 defaults = {
                     quant_kind: megamoe_op._default_megamoe_tactic_for_problem(
@@ -1272,7 +1271,7 @@ def test_megamoe_bf16_cpu_single_rank_staging(
 
     def query_megamoe_kernel_properties(**kwargs):
         probed.append(kwargs)
-        return 4096, False
+        return megamoe_op.MegaMoeKernelProperties(4096, False, True)
 
     monkeypatch.setattr(
         megamoe_op, "query_megamoe_kernel_properties", query_megamoe_kernel_properties
@@ -1298,6 +1297,8 @@ def test_megamoe_bf16_cpu_single_rank_staging(
         _local_staging_cache={},
         _launch_buffers={},
         _genphase_direct_input_buckets=set(),
+        _padding_drop_buckets=set(),
+        _ugpu_weight_layout="none",
     ).items():
         setattr(impl, name, value)
 
@@ -2140,7 +2141,7 @@ def test_megamoe_bf16_ep1_op_matches_fp32_reference(
     with torch.device(device):
         weights = _make_weights(shape, seed=11, device=device, gated=case.gated)
         fc1_weight = _kernel_fc1_weight(weights, case)
-        shared_bytes, _ = megamoe_op.query_megamoe_kernel_properties(**problem)
+        shared_bytes = megamoe_op.query_megamoe_kernel_properties(**problem).shared_workspace_bytes
         shared_workspace = torch.zeros(shared_bytes, dtype=torch.uint8, device=device)
         for num_tokens in _OP_TOKEN_COUNTS:
             zero_tokens = (0,) if num_tokens > 1 else ()
@@ -2253,7 +2254,7 @@ def test_megamoe_bf16_ep1_relu2_partial_tiles_repeated(intermediate: int, tactic
     failures = []
     with torch.device(device):
         weights = _make_weights(shape, seed=13, device=device, gated=case.gated)
-        shared_bytes, _ = megamoe_op.query_megamoe_kernel_properties(
+        shared_bytes = megamoe_op.query_megamoe_kernel_properties(
             world_size=1,
             num_topk=shape.top_k,
             num_experts_per_rank=shape.num_experts,
@@ -2265,7 +2266,7 @@ def test_megamoe_bf16_ep1_relu2_partial_tiles_repeated(intermediate: int, tactic
             apply_topk_in_fc1=False,
             quant_kind="bf16",
             activation_type=int(ActivationType.Relu2),
-        )
+        ).shared_workspace_bytes
         shared_workspace = torch.zeros(shared_bytes, dtype=torch.uint8, device=device)
         x, expert_ids, routing_weights = _make_tokens(
             _REPEAT_TOKENS, shape, case, seed=17, device=device, zero_weight_token=0
