@@ -12997,6 +12997,9 @@ class PyExecutor:
         _rebuild_disagg_imported_cache(self.resource_manager,
                                        cache_trans_complete_requests)
 
+        spec_config = getattr(self.model_engine, "spec_config", None)
+        rejection_on = self.enable_spec_decode and getattr(
+            spec_config, "use_rejection_sampling", False)
         for req in completed_receives:
             if getattr(req, "py_csa2_remote_tail_mode", None) == "destination":
                 raise RuntimeError(
@@ -13010,7 +13013,17 @@ class PyExecutor:
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
             ctx_draft_tokens = req.context_phase_params.draft_tokens
-            if not ctx_draft_tokens and self.enable_spec_decode:
+            if rejection_on:
+                # Rejection sampling reads the distribution each draft was
+                # sampled from, which stays on the CTX server, and this slot's
+                # row holds another request's. Verify placeholders against the
+                # one-hot placeholder distribution instead: the sampler accepts
+                # one only with the target's own probability of its token, so
+                # the first step's output keeps the target's distribution.
+                ctx_draft_tokens = [0
+                                    ] * self.model_engine.max_total_draft_tokens
+                req.py_needs_onehot_draft_probs = True
+            elif not ctx_draft_tokens and self.enable_spec_decode:
                 # CTX has no speculative decoding — fill dummy draft tokens
                 # so model_engine builds the correct input shape (1 + draft_len
                 # tokens per gen request). Dummies will be rejected on verify,

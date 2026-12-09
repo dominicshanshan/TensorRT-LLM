@@ -779,6 +779,52 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     executor._handle_errors.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("use_rejection_sampling", "ctx_draft_tokens", "expected_drafts", "expected_onehot"),
+    [
+        # Exact-match verification: the CTX drafts are verified as they are.
+        (False, [7, 8, 9], [7, 8, 9], False),
+        # Rejection sampling: the CTX drafts' distribution is not on this server, so the step
+        # verifies placeholders against the one-hot placeholder distribution.
+        (True, [7, 8, 9], [0, 0, 0], True),
+        # A CTX without speculative decoding: placeholders either way, one-hot under rejection.
+        (False, None, [0, 0, 0], False),
+        (True, None, [0, 0, 0], True),
+    ],
+    ids=["exact_match", "rejection", "no_ctx_drafts", "no_ctx_drafts_rejection"],
+)
+def test_receive_tail_verifies_ctx_drafts_with_a_legal_draft_distribution(
+    use_rejection_sampling, ctx_draft_tokens, expected_drafts, expected_onehot
+) -> None:
+    """The first generation step after a receive verifies the drafts the context server sent.
+    Under rejection sampling it needs the distribution each draft was sampled from, which the
+    context server keeps: the drafts become placeholders whose slot row the input preparation
+    one-hots (``py_needs_onehot_draft_probs``), instead of being accepted against the row another
+    request left in the slot."""
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        max_total_draft_tokens=3,
+        spec_config=SimpleNamespace(use_rejection_sampling=use_rejection_sampling),
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        py_needs_onehot_draft_probs=False,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_draft_tokens),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert request.py_draft_tokens == expected_drafts
+    assert request.py_needs_onehot_draft_probs is expected_onehot
+    assert request.new_tokens == [(41, 0)]
+
+
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])
 def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind) -> None:
     """With nothing to finish the batch-level preparation is skipped and no
