@@ -29,8 +29,12 @@ conversions: the SSM parameters become fp32 (`A = -exp(A_log)`, `D`,
 `dt_bias`), and the router's correction bias is fp32 in the checkpoint already.
 The checkpoint has no quantization scales of any kind.
 
-The checkpoint's MTP module (`mtp.*`) is not loaded: this target implements no
-draft path, and routing refuses speculative decoding.
+The checkpoint's MTP module (`mtp.*`, one `*E` step) is loaded only under speculative decoding
+(one-model MTP-Eagle, the only draft path routing admits): its fusion projection, attention
+sublayer, LatentMoE router, latent projections, shared expert and norms whole on every rank
+(`mtp_*`), its routed experts in the same 16-expert window as the stack's, fed to one more engine
+MoE layer at the draft layer's index (`num_hidden_layers`). Without speculative decoding a rank
+leaves the whole module unread.
 """
 
 import re
@@ -60,6 +64,12 @@ MOE_BACKENDS = {
 # `backbone.layers.{i}.mixer.experts.{e}.`.
 _LAYER_KEY = re.compile(r"backbone\.layers\.(\d+)\.")
 _EXPERT_KEY = re.compile(r"backbone\.layers\.\d+\.mixer\.experts\.(\d+)\.")
+# The MTP module's step: `mtp.layers.0` is its attention sublayer (behind the embedding/hidden
+# fusion), `mtp.layers.1` its LatentMoE sublayer, whose routed experts are `{_MTP_EXPERTS}.{e}.`.
+_MTP_ATTN = "mtp.layers.0"
+_MTP_MOE = "mtp.layers.1"
+_MTP_EXPERTS = f"{_MTP_MOE}.mixer.experts"
+_MTP_EXPERT_KEY = re.compile(r"mtp\.layers\.\d+\.mixer\.experts\.(\d+)\.")
 
 
 def engine_moe_backend(model_config) -> str:
@@ -101,15 +111,24 @@ def _whole(template: str):
     return lambda d, i: [(template.format(i=i), None, None)]
 
 
-def _qkv_build(d, i):
-    """Every q row, then every k row, then every v row: the fused qkv operand."""
-    p = f"backbone.layers.{i}.mixer"
+def _qkv_rows(d, p: str) -> list[Source]:
+    """Every q row, then every k row, then every v row of the attention mixer at `p`."""
     q, kv = d.q_width_r, d.kv_width
     return [
         (f"{p}.q_proj.weight", None, (slice(0, q),)),
         (f"{p}.k_proj.weight", None, (slice(q, q + kv),)),
         (f"{p}.v_proj.weight", None, (slice(q + kv, q + 2 * kv),)),
     ]
+
+
+def _qkv_build(d, i):
+    """The fused qkv operand of attention layer `i`."""
+    return _qkv_rows(d, f"backbone.layers.{i}.mixer")
+
+
+def _mtp_qkv_build(d, i):
+    """The fused qkv operand of the MTP module's attention sublayer."""
+    return _qkv_rows(d, f"{_MTP_ATTN}.mixer")
 
 
 # ----------------------------------------------------------------------------
@@ -248,6 +267,71 @@ class NemotronUltraBf16Dep32Weights:
         ),
     )
 
+    # The MTP module, declared only under speculative decoding: whole on every rank, like the
+    # stack's non-expert weights.
+    MTP_WEIGHTS: tuple[W, ...] = (
+        W("mtp_enorm", lambda d: (d.hidden,), _whole(f"{_MTP_ATTN}.enorm.weight"), None),
+        W("mtp_hnorm", lambda d: (d.hidden,), _whole(f"{_MTP_ATTN}.hnorm.weight"), None),
+        W(
+            "mtp_eh_proj_w",
+            lambda d: (d.hidden, 2 * d.hidden),
+            _whole(f"{_MTP_ATTN}.eh_proj.weight"),
+            None,
+        ),
+        W("mtp_attn_norm", lambda d: (d.hidden,), _whole(f"{_MTP_ATTN}.norm.weight"), None),
+        W("mtp_qkv_w", lambda d: (d.qkv_r, d.hidden), _mtp_qkv_build, None),
+        W(
+            "mtp_o_w",
+            lambda d: (d.hidden, d.q_width_r),
+            _whole(f"{_MTP_ATTN}.mixer.o_proj.weight"),
+            None,
+        ),
+        W("mtp_moe_norm", lambda d: (d.hidden,), _whole(f"{_MTP_MOE}.norm.weight"), None),
+        W(
+            "mtp_gate_w",
+            lambda d: (d.num_experts, d.hidden),
+            _whole(f"{_MTP_MOE}.mixer.gate.weight"),
+            None,
+        ),
+        W(
+            "mtp_gate_b",
+            lambda d: (d.num_experts,),
+            _whole(f"{_MTP_MOE}.mixer.gate.e_score_correction_bias"),
+            None,
+            dtype=torch.float32,
+        ),
+        W(
+            "mtp_fc1_lat_w",
+            lambda d: (d.latent, d.hidden),
+            _whole(f"{_MTP_MOE}.mixer.fc1_latent_proj.weight"),
+            None,
+        ),
+        W(
+            "mtp_fc2_lat_w",
+            lambda d: (d.hidden, d.latent),
+            _whole(f"{_MTP_MOE}.mixer.fc2_latent_proj.weight"),
+            None,
+        ),
+        W(
+            "mtp_sh_up_w",
+            lambda d: (d.shared_r, d.hidden),
+            _whole(f"{_MTP_MOE}.mixer.shared_experts.up_proj.weight"),
+            None,
+        ),
+        W(
+            "mtp_sh_down_w",
+            lambda d: (d.hidden, d.shared_r),
+            _whole(f"{_MTP_MOE}.mixer.shared_experts.down_proj.weight"),
+            None,
+        ),
+        W(
+            "mtp_final_norm",
+            lambda d: (d.hidden,),
+            _whole(f"{_MTP_MOE}.final_layernorm.weight"),
+            None,
+        ),
+    )
+
     def dims(self, core) -> SimpleNamespace:
         cfg = core.model_config.pretrained_config
         mapping = core.model_config.mapping
@@ -267,12 +351,27 @@ class NemotronUltraBf16Dep32Weights:
             cfg.n_routed_experts,
             mapping.moe_ep_size,
         )
+        moe_layers = [i for i, k in enumerate(kinds) if k == "moe"]
+        # Under speculative decoding (one-model MTP-Eagle, the only mode routing admits) the MTP
+        # module is the draft layer, at the index the engine maps its KV at: num_hidden_layers.
+        has_mtp = getattr(core.model_config, "spec_config", None) is not None
+        mtp_layer = None
+        if has_mtp:
+            mtp_layer = int(cfg.num_hidden_layers)
+            assert mtp_layer == len(kinds), (
+                f"num_hidden_layers={mtp_layer} but layers_block_type lists {len(kinds)} blocks: "
+                "the draft layer's index would alias a block of the stack"
+            )
         return SimpleNamespace(
             num_layers=len(kinds),
             kinds=kinds,
             mamba_layers=[i for i, k in enumerate(kinds) if k == "mamba"],
             attn_layers=[i for i, k in enumerate(kinds) if k == "attention"],
-            moe_layers=[i for i, k in enumerate(kinds) if k == "moe"],
+            moe_layers=moe_layers,
+            has_mtp=has_mtp,
+            mtp_layer=mtp_layer,
+            # Every engine MoE layer: the stack's, then the MTP module's.
+            expert_layers=moe_layers + ([mtp_layer] if has_mtp else []),
             hidden=cfg.hidden_size,
             vocab=cfg.vocab_size,
             # mamba
@@ -312,6 +411,11 @@ class NemotronUltraBf16Dep32Weights:
             engine_moe=engine_moe_backend(core.model_config),
         )
 
+    def entries(self, d: SimpleNamespace) -> tuple[W, ...]:
+        """The weight roles this configuration declares: the stack's, and the MTP module's under
+        speculative decoding."""
+        return self.WEIGHTS + (self.MTP_WEIGHTS if d.has_mtp else ())
+
     def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None]]:
         """`[(param key, layer index | None), ...]` -- the one place that decides
         which parameters an entry declares."""
@@ -322,7 +426,7 @@ class NemotronUltraBf16Dep32Weights:
     def declare(self, d: SimpleNamespace) -> nn.ParameterDict:
         """Allocate every weight the table declares (meta-init intercepts `torch.empty`)."""
         w = nn.ParameterDict()
-        for entry in self.WEIGHTS:
+        for entry in self.entries(d):
             dtype = entry.dtype or d.dtype
             for key, _ in self._targets(entry, d):
                 w[key] = nn.Parameter(
@@ -334,7 +438,7 @@ class NemotronUltraBf16Dep32Weights:
         """param key -> [(source row, transform | None)]."""
         d = self.dims(core)
         rows: dict[str, list[tuple[Source, Callable | None]]] = {}
-        for entry in self.WEIGHTS:
+        for entry in self.entries(d):
             for key, i in self._targets(entry, d):
                 rows[key] = [(s, entry.transform) for s in entry.src(d, i)]
         return rows
@@ -342,12 +446,13 @@ class NemotronUltraBf16Dep32Weights:
     @staticmethod
     def engine_expert_feed(d: SimpleNamespace, i: int) -> list[tuple[str, str, str]]:
         """Layer `i`'s routed experts for the engine's MoE layer: `(checkpoint up key,
-        checkpoint down key, engine expert prefix)` per expert of this rank's window.
+        checkpoint down key, engine expert prefix)` per expert of this rank's window. The MTP
+        module's layer (`d.mtp_layer`) reads the module's experts.
 
         The engine's loader takes `{e}.w1.weight` (FC1), `{e}.w3.weight` (the gate half,
         empty for the non-gated Relu2) and `{e}.w2.weight` (FC2), by global expert id.
         """
-        p = f"backbone.layers.{i}.mixer.experts"
+        p = _MTP_EXPERTS if i == d.mtp_layer else f"backbone.layers.{i}.mixer.experts"
         return [
             (f"{p}.{e}.up_proj.weight", f"{p}.{e}.down_proj.weight", str(e))
             for e in range(d.expert_offset, d.expert_offset + d.local_experts)
@@ -426,11 +531,11 @@ class NemotronUltraBf16Dep32Weights:
 
         # The routed experts, one engine MoE layer at a time, the scratch released after each so
         # peak load memory stays one layer deep.
-        assert set(core.routed_experts.keys()) == {str(i) for i in d.moe_layers}, (
+        assert set(core.routed_experts.keys()) == {str(i) for i in d.expert_layers}, (
             "engine MoE layers / MoE blocks drift",
             sorted(core.routed_experts.keys()),
         )
-        for i in d.moe_layers:
+        for i in d.expert_layers:
             fed = {}
             for up_key, down_key, e in self.engine_expert_feed(d, i):
                 assert allow_partial or (up_key in weights and down_key in weights), (
@@ -479,9 +584,9 @@ class NemotronUltraBf16Dep32Weights:
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(d, weights)
         assert leftover == expected, (
-            "checkpoint coverage: leftover keys are not exactly the MTP module plus this "
-            f"rank's off-window experts; unexpected {sorted(leftover - expected)[:8]}, "
-            f"missed {sorted(expected - leftover)[:8]}"
+            "checkpoint coverage: leftover keys are not exactly this rank's off-window experts "
+            "(and the MTP module without speculative decoding); unexpected "
+            f"{sorted(leftover - expected)[:8]}, missed {sorted(expected - leftover)[:8]}"
         )
         return consumed
 
@@ -489,7 +594,7 @@ class NemotronUltraBf16Dep32Weights:
         """Every checkpoint key this rank loads: what one whole weight update feeds."""
         d = self.dims(core)
         keys = {row[0] for rows in self.manifest(core).values() for row, _ in rows}
-        for i in d.moe_layers:
+        for i in d.expert_layers:
             for up_key, down_key, _ in self.engine_expert_feed(d, i):
                 keys.update((up_key, down_key))
         keys.add("lm_head.weight")
@@ -498,11 +603,17 @@ class NemotronUltraBf16Dep32Weights:
     @staticmethod
     def loaded_elsewhere(d: SimpleNamespace, key: str) -> bool:
         """Whether a checkpoint key belongs to no tensor of this rank but is still part of a
-        whole checkpoint: the MTP module, a routed expert outside this rank's window, or a
-        layer past the configured stack (a checkpoint directory holding a prefix of the layers
-        can still carry a later layer in a shared shard)."""
+        whole checkpoint: the MTP module without speculative decoding, a routed expert outside
+        this rank's window (the MTP module's included), or a layer past the configured stack (a
+        checkpoint directory holding a prefix of the layers can still carry a later layer in a
+        shared shard)."""
         if key.startswith("mtp."):
-            return True
+            if not d.has_mtp:
+                return True
+            expert = _MTP_EXPERT_KEY.match(key)
+            return expert is not None and not (
+                d.expert_offset <= int(expert.group(1)) < d.expert_offset + d.local_experts
+            )
         layer = _LAYER_KEY.match(key)
         if layer is not None and int(layer.group(1)) >= d.num_layers:
             return True
