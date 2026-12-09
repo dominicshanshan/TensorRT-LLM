@@ -14,7 +14,10 @@ needs no weights and no GPU:
   each MoE layer to exactly one rank, in its window, by global id;
 * the fused qkv operand is every q row, then both k heads, then both v heads;
 * what a rank leaves unread is exactly the MTP module, the experts outside its window and any
-  layer past the configured stack, which is the assertion `load` makes at the end.
+  layer past the configured stack, which is the assertion `load` makes at the end;
+* under speculative decoding the table also reads the MTP module: its non-expert tensors whole on
+  every rank, its experts in the same window, fed to the draft layer's engine MoE layer, and a rank
+  leaves only the other windows' experts unread.
 
 The shapes below are the checkpoint's own (the BF16 release's headers), written from its geometry
 rather than read back from the table under test.
@@ -74,9 +77,32 @@ _CHECKPOINT = [
 ]
 
 
-def _core(rank: int, moe_backend: str = "MEGAMOE_CUTEDSL", **mapping) -> SimpleNamespace:
-    """The few fields `dims` reads, at Ultra's numbers, for one rank of the 32-rank dep32 group."""
+# (checkpoint key pattern, shape) of every MTP module tensor the table reads whole: one `*E` step.
+_MTP_CHECKPOINT = [
+    (r"mtp\.layers\.0\.(enorm|hnorm|norm)\.weight", (HIDDEN,)),
+    (r"mtp\.layers\.0\.eh_proj\.weight", (HIDDEN, 2 * HIDDEN)),
+    (r"mtp\.layers\.0\.mixer\.q_proj\.weight", (Q_HEADS * HEAD_DIM, HIDDEN)),
+    (r"mtp\.layers\.0\.mixer\.[kv]_proj\.weight", (KV_HEADS * HEAD_DIM, HIDDEN)),
+    (r"mtp\.layers\.0\.mixer\.o_proj\.weight", (HIDDEN, Q_HEADS * HEAD_DIM)),
+    (r"mtp\.layers\.1\.(norm|final_layernorm)\.weight", (HIDDEN,)),
+    (r"mtp\.layers\.1\.mixer\.gate\.weight", (EXPERTS, HIDDEN)),
+    (r"mtp\.layers\.1\.mixer\.gate\.e_score_correction_bias", (EXPERTS,)),
+    (r"mtp\.layers\.1\.mixer\.fc1_latent_proj\.weight", (LATENT, HIDDEN)),
+    (r"mtp\.layers\.1\.mixer\.fc2_latent_proj\.weight", (HIDDEN, LATENT)),
+    (r"mtp\.layers\.1\.mixer\.shared_experts\.up_proj\.weight", (SHARED, HIDDEN)),
+    (r"mtp\.layers\.1\.mixer\.shared_experts\.down_proj\.weight", (HIDDEN, SHARED)),
+]
+# The draft layer's index: the engine maps the MTP module's KV after the stack's layers.
+MTP_LAYER = len(KINDS)
+
+
+def _core(
+    rank: int, moe_backend: str = "MEGAMOE_CUTEDSL", mtp: bool = False, **mapping
+) -> SimpleNamespace:
+    """The few fields `dims` reads, at Ultra's numbers, for one rank of the 32-rank dep32 group;
+    with `mtp`, under speculative decoding (one-model MTP-Eagle, the mode routing admits)."""
     cfg = SimpleNamespace(
+        num_hidden_layers=len(KINDS),
         layers_block_type=list(KINDS),
         hidden_size=HIDDEN,
         vocab_size=VOCAB,
@@ -102,12 +128,13 @@ def _core(rank: int, moe_backend: str = "MEGAMOE_CUTEDSL", **mapping) -> SimpleN
         mapping=SimpleNamespace(**fields),
         torch_dtype=torch.bfloat16,
         moe_backend_requested=moe_backend,
+        spec_config=SimpleNamespace(decoding_type="MTP") if mtp else None,
     )
     return SimpleNamespace(model_config=model_config)
 
 
 def _checkpoint_shape(key: str) -> tuple[int, ...]:
-    for pattern, shape in _CHECKPOINT:
+    for pattern, shape in _CHECKPOINT + _MTP_CHECKPOINT:
         if re.fullmatch(pattern, key):
             return shape
     raise AssertionError(f"the table reads a checkpoint key this test does not know: {key}")
@@ -115,7 +142,7 @@ def _checkpoint_shape(key: str) -> tuple[int, ...]:
 
 def _declared_shapes(d: SimpleNamespace) -> dict[str, tuple[int, ...]]:
     shapes = {}
-    for entry in W.MODEL_WEIGHTS.WEIGHTS:
+    for entry in W.MODEL_WEIGHTS.entries(d):
         keys = (
             [entry.name]
             if entry.layers is None
@@ -322,3 +349,116 @@ def test_a_request_routing_never_admits_is_refused():
 def test_dims_refuse_another_layout(mapping, missed):
     with pytest.raises(AssertionError, match=missed):
         W.MODEL_WEIGHTS.dims(_core(0, **mapping))
+
+
+# --- under speculative decoding: the MTP module ---------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def mtp_ranks():
+    """`(dims, declared shapes, manifest)` of each of the 32 ranks under speculative decoding."""
+    out = []
+    for rank in range(RANKS):
+        core = _core(rank, mtp=True)
+        d = W.MODEL_WEIGHTS.dims(core)
+        out.append((d, _declared_shapes(d), W.MODEL_WEIGHTS.manifest(core)))
+    return out
+
+
+def test_without_speculative_decoding_the_table_declares_no_mtp_weight(ranks):
+    for d, shapes, _ in ranks:
+        assert (d.has_mtp, d.mtp_layer, d.expert_layers) == (False, None, MOE_LAYERS)
+        assert not any(k.startswith("mtp_") for k in shapes)
+
+
+def test_every_rank_reads_the_mtp_module_whole(mtp_ranks):
+    """The MTP module's non-expert tensors are whole on every rank, each filling its declared
+    weight exactly once, at the checkpoint's shapes; the stack's reads are unchanged."""
+    stack = {row[0][0] for rows in _core_manifest(0).values() for row in rows}
+    for rank, (d, shapes, manifest) in enumerate(mtp_ranks):
+        assert (d.has_mtp, d.mtp_layer, d.expert_layers) == (True, MTP_LAYER, MOE_LAYERS + [5])
+        read = {row[0][0] for rows in manifest.values() for row in rows}
+        mtp = {k for k in read if k.startswith("mtp.")}
+        assert read - mtp == stack, f"rank {rank}: speculative decoding changed the stack's reads"
+        assert len(mtp) == 16, f"rank {rank}: {sorted(mtp)}"
+        assert not any(".experts." in k for k in mtp)
+        for param, rows in manifest.items():
+            if not param.startswith("mtp_"):
+                continue
+            boxes = [_box(dst, shapes[param]) for (_, _, dst), _ in rows]
+            for ((key, src, _), _), box in zip(rows, boxes):
+                assert src is None, f"rank {rank} reads a slice {src} of {key}"
+                assert _volume(_box(None, _checkpoint_shape(key))) == _volume(box), (rank, key)
+            assert sum(map(_volume, boxes)) == _volume(tuple((0, n) for n in shapes[param]))
+    assert mtp_ranks[0][1]["mtp_gate_b"] == (EXPERTS,)
+    assert [r[0][0] for r in mtp_ranks[0][2]["mtp_qkv_w"]] == [
+        "mtp.layers.0.mixer.q_proj.weight",
+        "mtp.layers.0.mixer.k_proj.weight",
+        "mtp.layers.0.mixer.v_proj.weight",
+    ]
+
+
+def _core_manifest(rank: int) -> dict:
+    return W.MODEL_WEIGHTS.manifest(_core(rank))
+
+
+def test_the_mtp_experts_are_this_ranks_window_of_the_module(mtp_ranks):
+    """The draft layer's engine MoE layer gets the MTP module's experts in the rank's window; across
+    the 32 ranks each is fed exactly once."""
+    fed = []
+    p = "mtp.layers.1.mixer.experts"
+    for rank, (d, _, _) in enumerate(mtp_ranks):
+        feed = W.MODEL_WEIGHTS.engine_expert_feed(d, d.mtp_layer)
+        assert feed == [
+            (f"{p}.{e}.up_proj.weight", f"{p}.{e}.down_proj.weight", str(e))
+            for e in range(WINDOW * rank, WINDOW * (rank + 1))
+        ], f"rank {rank}"
+        fed.extend(int(e) for _, _, e in feed)
+    assert sorted(fed) == list(range(EXPERTS))
+
+
+def test_with_mtp_a_rank_leaves_only_the_other_windows_unread(mtp_ranks):
+    """`load`'s closing assertion under speculative decoding: a rank reads the whole MTP module but
+    the other ranks' windows of its experts."""
+    table = {
+        row[0][0] for _, _, manifest in mtp_ranks for rows in manifest.values() for row in rows
+    }
+    experts = {
+        f"{prefix}.{e}.{proj}_proj.weight"
+        for prefix in [f"backbone.layers.{i}.mixer.experts" for i in MOE_LAYERS]
+        + ["mtp.layers.1.mixer.experts"]
+        for e in range(EXPERTS)
+        for proj in ("up", "down")
+    }
+    past = {"backbone.layers.99.mixer.in_proj.weight"}
+    checkpoint = table | experts | past | {"lm_head.weight"}
+    for rank, (d, _, manifest) in enumerate(mtp_ranks):
+        fed = {
+            k
+            for i in d.expert_layers
+            for up, down, _ in W.MODEL_WEIGHTS.engine_expert_feed(d, i)
+            for k in (up, down)
+        }
+        consumed = (
+            {row[0][0] for rows in manifest.values() for row in rows} | fed | {"lm_head.weight"}
+        )
+        leftover = checkpoint - consumed
+        assert leftover == W.NemotronUltraBf16Dep32Weights.expected_unconsumed(
+            d, dict.fromkeys(checkpoint)
+        )
+        window = range(WINDOW * rank, WINDOW * (rank + 1))
+        outside = {k for k in experts if int(k.split(".experts.")[1].split(".")[0]) not in window}
+        assert leftover == outside | past, f"rank {rank}: unexpected leftovers"
+        assert (
+            W.MODEL_WEIGHTS.refit_keys(
+                SimpleNamespace(model_config=_core(rank, mtp=True).model_config)
+            )
+            == consumed
+        )
+
+
+def test_dims_refuse_a_draft_layer_inside_the_stack():
+    core = _core(0, mtp=True)
+    core.model_config.pretrained_config.num_hidden_layers = len(KINDS) - 1
+    with pytest.raises(AssertionError, match="alias a block of the stack"):
+        W.MODEL_WEIGHTS.dims(core)

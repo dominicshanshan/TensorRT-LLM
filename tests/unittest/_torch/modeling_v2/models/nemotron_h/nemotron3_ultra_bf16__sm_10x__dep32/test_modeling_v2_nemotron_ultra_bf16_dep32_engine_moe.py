@@ -359,6 +359,8 @@ _DIMS = SimpleNamespace(
     heads_r=2,
     head_dim_ssm=4,
     ssm_state=8,
+    # Without speculative decoding: no draft layer, no replay views.
+    has_mtp=False,
 )
 
 

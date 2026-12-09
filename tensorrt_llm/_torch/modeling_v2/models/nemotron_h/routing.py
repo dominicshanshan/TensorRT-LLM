@@ -103,6 +103,17 @@ def _trtllm_bf16_refits_in_place() -> bool:
     return hasattr(BF16TRTLLMGenFusedMoEMethod, "_use_inplace_refit")
 
 
+# One-model MTP-Eagle on the checkpoint's own MTP module (`mtp.*`, one `*E` step: an attention
+# sublayer behind the embedding/hidden fusion, then a LatentMoE sublayer), drafted as one linear
+# chain. Only dep32 runs it, at these draft lengths: its Mamba2 verify rows run the replay state
+# update, whose step width is fixed at build, so the draft length cannot change at runtime.
+_BF16_MTP_LAYOUTS = frozenset({_BF16_DEP32})
+_MTP_PATTERN = "*E"
+_MTP_DRAFT_LENS = (1, 2, 3)
+#: Set to 0, the engine keeps the full intermediate SSM states for speculative decoding instead of
+#: the replay history, which the targets do not implement.
+MAMBA_REPLAY_ENV = "TRTLLM_USE_MAMBA_REPLAY"
+
 # The KV cache algorithms each BF16 layout was gated with (None: the checkpoint's bf16).
 _BF16_KV_ALGOS = {
     _BF16_TEP8: (None,),
@@ -150,6 +161,58 @@ _NVFP4_DEP4 = (4, True, 1, 4)
 _NVFP4_LAYOUTS = frozenset({_NVFP4_TEP4, _NVFP4_DEP4})
 # The NVFP4 targets run their routed experts on the trtllm-gen fp4 runner.
 _NVFP4_MOE_BACKENDS = frozenset({"AUTO", "TRTLLM"})
+
+
+def _mtp_refusal(spec_config: Any, cfg: Any, nvfp4: bool, layout: tuple) -> Optional[str]:
+    """Why the targets cannot draft with `spec_config`, or None when the dep32 target can: one-model
+    MTP-Eagle over the checkpoint's single `*E` MTP module, a fixed linear chain of 1 to 3 drafts
+    whose weights and experts come from the target checkpoint."""
+    if nvfp4 or layout not in _BF16_MTP_LAYOUTS:
+        return "only the BF16 dep32 target implements a draft path"
+    if getattr(spec_config, "decoding_type", None) != "MTP":
+        return "the dep32 target drafts with the checkpoint's MTP module only (decoding_type MTP)"
+    layers = getattr(cfg, "num_nextn_predict_layers", None)
+    pattern = getattr(cfg, "mtp_hybrid_override_pattern", None)
+    if layers != 1 or pattern != _MTP_PATTERN:
+        return (
+            f"the checkpoint declares num_nextn_predict_layers={layers}, "
+            f"mtp_hybrid_override_pattern={pattern!r}; the dep32 target implements one "
+            f"{_MTP_PATTERN!r} MTP module"
+        )
+    if not spec_config.spec_dec_mode.is_mtp_eagle_one_model():
+        return "use_mtp_vanilla=True; the dep32 target runs one-model MTP-Eagle"
+    draft_len = spec_config.max_draft_len
+    if draft_len not in _MTP_DRAFT_LENS or spec_config.max_total_draft_tokens != draft_len:
+        return (
+            f"max_draft_len={draft_len}, max_total_draft_tokens="
+            f"{spec_config.max_total_draft_tokens}; the dep32 target verifies one linear chain of "
+            f"{', '.join(map(str, _MTP_DRAFT_LENS))} drafts"
+        )
+    unsupported = {
+        "use_dynamic_tree": spec_config.use_dynamic_tree,
+        "draft_len_schedule": spec_config.draft_len_schedule is not None,
+        "max_concurrency": spec_config.max_concurrency is not None,
+        "acceptance_rate_threshold": spec_config.acceptance_rate_threshold is not None,
+        "use_relaxed_acceptance_for_thinking": spec_config.use_relaxed_acceptance_for_thinking,
+        "sa_config": spec_config.sa_config is not None,
+        "speculative_model": spec_config.speculative_model is not None,
+        "moe_backend": spec_config.moe_backend is not None,
+        "moe_tactic": spec_config.moe_tactic is not None,
+        "draft_lm_head_dtype": spec_config.draft_lm_head_dtype != "auto",
+        "draft_moe_dtype": spec_config.draft_moe_dtype != "auto",
+    }
+    asked = sorted(name for name, on in unsupported.items() if on)
+    if asked:
+        return (
+            f"speculative_config sets {', '.join(asked)}; the dep32 target drafts a fixed-length "
+            "chain from the target checkpoint's MTP module, its experts on the target's MoE backend"
+        )
+    if os.environ.get(MAMBA_REPLAY_ENV, "1") == "0":
+        return (
+            f"{MAMBA_REPLAY_ENV}=0; the dep32 target verifies its Mamba2 rows with the replay "
+            "state update only"
+        )
+    return None
 
 
 def _block_kinds(pretrained_config: Any) -> frozenset:
@@ -330,10 +393,12 @@ def route(
 
     # The engine choices.
     if spec_config is not None:
-        raise NoTarget(
-            f"speculative decoding {type(spec_config).__name__}; the targets implement no "
-            "draft path (the checkpoint's MTP module is not loaded)"
-        )
+        refusal = _mtp_refusal(spec_config, cfg, nvfp4, layout)
+        if refusal is not None:
+            raise NoTarget(
+                f"speculative decoding {type(spec_config).__name__} at parallel layout {split}: "
+                f"{refusal}"
+            )
     if model_config.torch_dtype != torch.bfloat16:
         raise NoTarget(
             f"the engine runs the model in {model_config.torch_dtype}; the targets are bf16"

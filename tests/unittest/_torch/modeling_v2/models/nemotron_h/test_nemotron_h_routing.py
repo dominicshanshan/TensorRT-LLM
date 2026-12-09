@@ -8,15 +8,22 @@ basename is family-specific because neither this directory nor GLM's has an
 ``__init__.py``: two ``test_routing.py`` files would clash in one local session.
 """
 
+import re
 from dataclasses import replace
 
 import pytest
 import torch
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MoeConfig, NGramDecodingConfig, TorchLlmArgs
+from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
+from tensorrt_llm.llmapi.llm_args import (
+    KvCacheConfig,
+    MoeConfig,
+    MTPDecodingConfig,
+    NGramDecodingConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -393,9 +400,7 @@ def test_ultra_bf16_dep16_refuses_engine_choices_it_never_ran(llm_kwargs, missed
 def test_ultra_bf16_dep16_block_reuse_is_opt_in(monkeypatch):
     """The disaggregated context tier reuses prefixes; dep16 admits block reuse only when asked
     for, since no gate has run it, and no other target admits it at all."""
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.routing import (
-        BF16_DEP16_BLOCK_REUSE_ENV,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.routing import BF16_DEP16_BLOCK_REUSE_ENV
 
     # trtllm-llmapi-launch drops MV2_, SLURM_, UCX_ and OMPI_ variables before the ranks start.
     assert not BF16_DEP16_BLOCK_REUSE_ENV.startswith(("MV2_", "SLURM_", "UCX_", "OMPI_"))
@@ -644,6 +649,77 @@ def test_ultra_bf16_dep32_refuses_another_moe_backend(backend):
 def test_ultra_bf16_dep32_with_speculative_decoding_does_not_match():
     config = _model_config(_ultra_bf16_config(), spec_config=_NGRAM, **_DEP32)
     _refused(config, "speculative decoding")
+
+
+# The BF16 release's MTP module, as its config.json declares it: one `*E` step.
+_ULTRA_MTP = dict(num_nextn_predict_layers=1, mtp_hybrid_override_pattern="*E")
+
+
+def _mtp(**overrides) -> MTPDecodingConfig:
+    """One-model MTP-Eagle as the rollout recipes ask for it: rejection sampling at T=1."""
+    fields = dict(max_draft_len=3, use_rejection_sampling=True)
+    fields.update(overrides)
+    return MTPDecodingConfig(**fields)
+
+
+@pytest.mark.parametrize("draft_len", [1, 2, 3])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_ultra_bf16_dep32_matches_with_mtp(draft_len, mode):
+    """dep32 drafts with the checkpoint's MTP module, a linear chain of 1 to 3 drafts."""
+    config = _model_config(
+        _ultra_bf16_config(**_ULTRA_MTP), spec_config=_mtp(max_draft_len=draft_len), **_DEP32
+    )
+    assert _qualified(modeling_v2_resolve(config, _llm_args(mode))) == _ULTRA_BF16_DEP32_TARGET
+
+
+@pytest.mark.parametrize("backend", ["MEGAMOE_CUTEDSL", "TRTLLM"])
+def test_ultra_bf16_dep32_mtp_runs_on_each_role_moe_backend(backend):
+    """A disaggregated deployment's context tier (MegaMoE) and generation tier (TRTLLM) both draft:
+    the MTP module's experts run on the engine's own backend."""
+    config = replace(
+        _model_config(_ultra_bf16_config(**_ULTRA_MTP), spec_config=_mtp(), **_DEP32),
+        moe_backend_requested=backend,
+    )
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _ULTRA_BF16_DEP32_TARGET
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "spec_kwargs", "missed"),
+    [
+        ({}, {}, "num_nextn_predict_layers=None"),
+        (
+            dict(_ULTRA_MTP, mtp_hybrid_override_pattern="*M"),
+            {},
+            "mtp_hybrid_override_pattern='*M'",
+        ),
+        (_ULTRA_MTP, dict(max_draft_len=4), "max_draft_len=4"),
+        (_ULTRA_MTP, dict(use_mtp_vanilla=True), "use_mtp_vanilla=True"),
+        (_ULTRA_MTP, dict(draft_len_schedule={1: 3, 16: 1}), "draft_len_schedule"),
+        (_ULTRA_MTP, dict(moe_backend="CUTLASS"), "moe_backend"),
+    ],
+    ids=["no_mtp_module", "other_pattern", "draft_len_4", "vanilla", "dynamic_len", "draft_moe"],
+)
+def test_ultra_bf16_dep32_refuses_drafts_it_does_not_implement(config_kwargs, spec_kwargs, missed):
+    config = _model_config(
+        _ultra_bf16_config(**config_kwargs), spec_config=_mtp(**spec_kwargs), **_DEP32
+    )
+    _refused(config, re.escape(missed))
+
+
+def test_ultra_bf16_dep32_mtp_needs_the_mamba_replay(monkeypatch):
+    """The verify rows run the Mamba2 replay state update; without it the engine keeps full
+    intermediate SSM states, which the target does not read."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.routing import MAMBA_REPLAY_ENV
+
+    config = _model_config(_ultra_bf16_config(**_ULTRA_MTP), spec_config=_mtp(), **_DEP32)
+    monkeypatch.setenv(MAMBA_REPLAY_ENV, "0")
+    _refused(config, f"{MAMBA_REPLAY_ENV}=0")
+
+
+@pytest.mark.parametrize("mapping", [_TEP8, _DEP16], ids=["tep8", "dep16"])
+def test_ultra_bf16_mtp_is_dep32_only(mapping):
+    config = _model_config(_ultra_bf16_config(**_ULTRA_MTP), spec_config=_mtp(), **mapping)
+    _refused(config, "only the BF16 dep32 target implements a draft path")
 
 
 def test_ultra_nvfp4_does_not_route_to_dep32():

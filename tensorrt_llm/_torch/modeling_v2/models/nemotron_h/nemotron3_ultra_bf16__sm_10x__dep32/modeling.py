@@ -63,6 +63,16 @@ only parts that read the step's batch, run in `eager_on_graph` breaks that read 
 metadata at every replay, and every other op is row-wise over the bucket's rows. The engine
 pads every rank to the same bucket, so the MoE exchange's per-rank counts are fixed per bucket.
 
+One-model MTP-Eagle (`speculative_config` with decoding_type MTP, 1 to 3 drafts; see routing) runs
+the checkpoint's MTP module through the engine's MTP-Eagle worker, which verifies, accepts, commits
+the recurrent state and drafts after the stack's forward. The module (`MtpTarget`) is one `*E` step:
+the embedding and the stack's output fused by `eh_proj`, an attention sublayer whose KV the engine
+maps at layer `num_hidden_layers`, then a LatentMoE sublayer whose routed experts run in one more
+engine MoE layer. Its weights live in the stack's table, so they load and refit with it. A verify
+step gives every generation request `max_draft_len + 1` rows; the Mamba2 blocks run them through
+the replay state update (the conv windows of every row kept for the engine to commit the accepted
+one), the attention blocks through the engine's speculative attention masks.
+
 Each target is self-contained: it holds the per-layer weight views it reads,
 passes every argument to every op at the call site, and shares no code with the
 other targets.
@@ -75,24 +85,23 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
-    thop_attention,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import (
-    eager_on_graph,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import (
-    flashinfer_rmsnorm,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.gemm.flashinfer_direct_bf16_gemm import (  # noqa: E501
     flashinfer_direct_bf16_gemm,
 )
@@ -117,16 +126,20 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_update import (  # noqa: E501
     selective_state_update,
 )
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
+    causal_conv1d_update as causal_conv1d_update_triton,
+)
+from tensorrt_llm._torch.modules.mamba.replay_selective_state_update import (
+    replay_selective_state_update,
+)
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
+from ..routing import MAMBA_REPLAY_ENV
 from . import weights as _weights
 
 #: Stock code this target runs outside the catalog, declared so it is not consumed silently: every
@@ -136,6 +149,16 @@ UNCERTIFIED_GENERIC_CALLS = (
     # The engine hooks this target inherits.
     "tensorrt_llm._torch.models.modeling_utils.DecoderModel",
     "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM",
+    # Speculative decoding: the engine's MTP-Eagle worker (verification, acceptance, the
+    # recurrent-state commit and the draft loop) and its draft KV layout decision.
+    "tensorrt_llm._torch.speculative.get_spec_worker",
+    "tensorrt_llm._torch.speculative.should_use_separate_draft_kv_cache",
+    # The verify rows' speculative attention: the engine's per-request position offsets.
+    "tensorrt_llm._torch.attention.backends.fmha.phased.get_spec_decoding_position_offsets",
+    # The verify rows' Mamba2 step: Modeling V1's multi-token conv (each row's window kept for
+    # the commit) and replay state update, the kernels its Mamba2 mixer runs there.
+    "tensorrt_llm._torch.modules.mamba.causal_conv1d_triton.causal_conv1d_update",
+    "tensorrt_llm._torch.modules.mamba.replay_selective_state_update.replay_selective_state_update",
     # The routed experts and their exchange between ranks: the engine's MoE layer, its
     # communication strategy and the routing it applies.
     "tensorrt_llm._torch.moe.fused_moe.create_moe",
@@ -269,9 +292,53 @@ _CALL_CONSTANTS = dict(
     kv_norm_weight=None,
     kv_norm_eps=1e-6,
     skip_correction_threshold=0.0,
-    # Routing refuses speculative decoding: no draft positions.
-    spec_decoding_position_offsets=None,
 )
+
+
+def _step_args(md: TrtllmAttentionMetadata) -> dict:
+    """Project the prepared metadata onto thop_attention's explicit batch state: every target's
+    and the MTP module's attention. Under speculative decoding the verify rows' masks and position
+    offsets; outside it the engine leaves the speculative fields off."""
+    return dict(
+        sequence_length=md.kv_lens_cuda_runtime,
+        host_past_key_value_lengths=md.kv_lens_runtime,
+        host_total_kv_lens=md.host_total_kv_lens,
+        context_lengths=md.prompt_lens_cuda_runtime,
+        host_context_lengths=md.prompt_lens_cpu_runtime,
+        host_request_types=md.host_request_types_runtime,
+        kv_cache_block_offsets=md.kv_cache_block_offsets,
+        host_kv_cache_pool_pointers=md.host_kv_cache_pool_pointers,
+        host_kv_cache_pool_mapping=md.host_kv_cache_pool_mapping,
+        workspace=md.effective_workspace,
+        tokens_per_block=md.tokens_per_block,
+        max_num_requests=md.max_num_requests,
+        max_context_length=md.max_context_length,
+        max_seq_len=md.max_seq_len,
+        num_contexts=md.num_contexts,
+        num_ctx_tokens=md.num_ctx_tokens,
+        trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
+        use_paged_context_fmha=md.use_paged_context_fmha,
+        beam_width=md.effective_beam_width,
+        cache_indirection=md.cache_indirection,
+        block_ids_per_seq=md.block_ids_per_seq,
+        max_context_q_len_override=md.max_context_q_len_override,
+        is_cross=md.is_cross,
+        is_spec_decoding_enabled=md.is_spec_decoding_enabled,
+        use_spec_decoding=md.use_spec_decoding,
+        is_spec_dec_tree=md.is_spec_dec_tree,
+        spec_decoding_generation_lengths=md.spec_decoding_generation_lengths,
+        spec_decoding_position_offsets=get_spec_decoding_position_offsets(md),
+        spec_decoding_packed_mask=md.spec_decoding_packed_mask,
+        spec_decoding_bl_tree_mask_offset=md.spec_decoding_bl_tree_mask_offset,
+        spec_decoding_bl_tree_mask=md.spec_decoding_bl_tree_mask,
+        spec_decoding_target_max_draft_tokens=md.max_total_draft_tokens,
+        spec_bl_tree_first_sparse_mask_offset_kv=md.spec_bl_tree_first_sparse_mask_offset_kv,
+        num_sparse_topk=md.num_sparse_topk,
+        flash_mla_tile_scheduler_metadata=md.flash_mla_tile_scheduler_metadata,
+        flash_mla_num_splits=md.flash_mla_num_splits,
+        max_num_sequences=md.max_num_sequences,
+        force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+    )
 
 
 def _env_rows(name: str, default: int, lo: int, hi: int | None) -> int:
@@ -323,13 +390,19 @@ class _Moe(NamedTuple):
 
 
 class _Bound(NamedTuple):
-    """Everything taken off one KV cache manager: the attention layers' pool rows and the
-    mamba layers' conv and SSM state pools."""
+    """Everything taken off one KV cache manager: the attention layers' pool rows (the MTP
+    module's included), the mamba layers' conv and SSM state pools and, under speculative
+    decoding, the verify rows' per-layer replay history and conv windows."""
 
     cm: object
     pool_row: dict
     conv: dict
     ssm: dict
+    # Under speculative decoding: per mamba layer the manager's Mamba2 layer cache (conv windows
+    # and replay history), the windows' row indices and the replay step width; else None.
+    mamba_cache: dict | None = None
+    int_idx: torch.Tensor | None = None
+    replay_width: int | None = None
 
 
 def _layer_views(core) -> list:
@@ -387,7 +460,8 @@ def _routed_moe_kwargs(model_config: ModelConfig, d, w: nn.ParameterDict, layer_
     """`create_moe`'s arguments for MoE block `layer_idx`: the checkpoint's routed experts in
     the latent space (512 x [5120, 2048], non-gated Relu2, no bias) behind its router (sigmoid
     + correction bias selection, one group, top-22, renormalized and scaled), expert-parallel
-    by the engine's mapping (moe_tp 1, moe_ep 32: 16-expert windows) under attention DP."""
+    by the engine's mapping (moe_tp 1, moe_ep 32: 16-expert windows) under attention DP. Layer
+    `d.mtp_layer` is the MTP module's, routed on its own correction bias."""
     from tensorrt_llm._torch.moe.fused_moe import (
         DeepSeekV3MoeRoutingMethod,
         MoEWeightLoadingMode,
@@ -395,7 +469,7 @@ def _routed_moe_kwargs(model_config: ModelConfig, d, w: nn.ParameterDict, layer_
     )
     from tensorrt_llm._torch.utils import ActivationType
 
-    bias_key = f"l{layer_idx}_gate_b"
+    bias_key = "mtp_gate_b" if layer_idx == d.mtp_layer else f"l{layer_idx}_gate_b"
     return dict(
         routing_method=DeepSeekV3MoeRoutingMethod(
             top_k=d.top_k,
@@ -443,7 +517,7 @@ def _routed_experts(model_config: ModelConfig, d, w: nn.ParameterDict) -> nn.Mod
     leaf = _ENGINE_MOE_LEAVES[backend]
     window = list(range(d.expert_offset, d.expert_offset + d.local_experts))
     layers = nn.ModuleDict()
-    for i in d.moe_layers:
+    for i in d.expert_layers:
         moe = create_moe(**_routed_moe_kwargs(model_config, d, w, i))
         if not isinstance(moe, ConfigurableMoE):
             raise RuntimeError(
@@ -487,6 +561,100 @@ def _exchange(moe: nn.Module) -> str:
     )
 
 
+def _rows_per_seq(core, spec_metadata, num_seqs: int, num_rows: int) -> int:
+    """Rows per generation sequence of a step: 1, or under speculative decoding the verify width
+    (the last accepted token, then the drafts). Host ints, constant per captured graph."""
+    p = num_rows // num_seqs if num_seqs else 1
+    assert p * num_seqs == num_rows, (
+        f"{num_rows} generation rows over {num_seqs} generation sequences: a ragged per-sequence "
+        "draft length is neither a verify step nor a decode step"
+    )
+    assert p == 1 or core.dims.has_mtp, (
+        f"{p} rows per generation sequence without speculative decoding; the decode step runs one"
+    )
+    if spec_metadata is not None and num_seqs:
+        assert p == spec_metadata.runtime_draft_len + 1, (
+            f"{p} rows per generation sequence, but the worker's runtime_draft_len is "
+            f"{spec_metadata.runtime_draft_len}"
+        )
+    return p
+
+
+def _mamba_verify(
+    core,
+    L: _Mamba,
+    i: int,
+    zxbcdt: torch.Tensor,
+    y: torch.Tensor,
+    si: torch.Tensor,
+    mm,
+    first_seq: int,
+    num_seqs: int,
+    p: int,
+) -> None:
+    """Mamba2 layer `i` over a verify step's generation rows: `num_seqs` sequences of `p` rows
+    each, sequences `[first_seq, first_seq + num_seqs)` of the batch; `zxbcdt` and `y` are their
+    rows, `si` their state slots. Writes `y`.
+
+    The conv leaves the conv state alone and keeps every row's window in the manager's
+    intermediate buffer; the replay state update first replays the tokens the previous verify
+    accepted into the SSM state, then runs the `p` rows from it and records them. The worker
+    commits the accepted row's window and the replay bookkeeping once it has sampled (the cache
+    manager's `update_mamba_states`)."""
+    bound = core._bound
+    d = core.dims
+    assert bound.mamba_cache is not None, "verify rows, but no replay views were bound"
+    assert p == bound.replay_width, (
+        f"{p} rows per verify sequence, but the replay history was laid out for "
+        f"{bound.replay_width}: the draft length cannot change at runtime"
+    )
+    cache = bound.mamba_cache[i]
+    din, conv_c = d.d_inner_r, d.conv_r
+    heads, hd, gn = d.heads_r, d.head_dim_ssm, d.gn_r
+    groups, st = d.groups_r, d.ssm_state
+    rows = num_seqs * p
+    xbc = zxbcdt[:, din : din + conv_c]
+    dt = zxbcdt[:, din + conv_c :]
+    # The rows as [sequences, channels, p] views of the projection; the activation is a new
+    # [sequences, channels, p] buffer, made token-major for the state update.
+    act = causal_conv1d_update_triton(
+        xbc.view(num_seqs, p, conv_c).transpose(1, 2),
+        bound.conv[i],
+        L.conv_w,
+        L.conv_b,
+        activation="silu",
+        conv_state_indices=si,
+        intermediate_conv_window=cache.intermediate_conv_window,
+        intermediate_state_indices=bound.int_idx[:num_seqs],
+        pad_slot_id=_PAD_SLOT_ID,
+        launch_dependent_kernels=True,
+    )
+    act = act.transpose(1, 2).reshape(rows, conv_c)
+    replay_selective_state_update(
+        bound.ssm[i],
+        cache.old_x,
+        cache.old_B,
+        cache.old_dt,
+        cache.old_dA_cumsum,
+        cache.cache_buf_idx,
+        cache.prev_num_accepted_tokens,
+        act[:, :din].view(num_seqs, p, heads, hd),
+        dt[:, :, None].expand(rows, heads, hd).view(num_seqs, p, heads, hd),
+        L.A_hd,
+        act[:, din : din + gn].view(num_seqs, p, groups, st),
+        act[:, din + gn :].view(num_seqs, p, groups, st),
+        out=y.view(num_seqs, p, heads, hd),
+        n_writes=mm.replay_n_writes,
+        replay_work_items=mm.replay_work_items[:num_seqs],
+        state_batch_indices=si,
+        D=L.D_hd,
+        replay_batch_indices=mm.replay_state_indices[first_seq : first_seq + num_seqs],
+        dt_bias=L.dt_bias_hd,
+        dt_softplus=True,
+        launch_with_pdl=True,
+    )
+
+
 class NemotronUltraBf16Dep32ModelingV2(DecoderModel):
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
@@ -505,6 +673,8 @@ class NemotronUltraBf16Dep32ModelingV2(DecoderModel):
         self.splitk_projections = _SPLITK_PROJECTIONS_DEFAULT
         self._prefill: "PrefillTarget | None" = None
         self._decode: "DecodeTarget | None" = None
+        # The MTP module's step under speculative decoding.
+        self._mtp: "MtpTarget | None" = None
         # bf16 copies of fp32 parameters that kernels read in bf16 (key -> tensor): made once with
         # the targets, refreshed in place by later post_load_weights calls (captured graphs read them).
         self._bf16_copies: dict[str, torch.Tensor] = {}
@@ -608,6 +778,8 @@ class NemotronUltraBf16Dep32ModelingV2(DecoderModel):
         self.side_stream = torch.cuda.Stream()
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+        if self.dims.has_mtp:
+            self._mtp = MtpTarget(self)
 
     def _bind_cache_manager(self, md) -> None:
         """Take every pool view this model reads from one KV cache manager.
@@ -634,6 +806,7 @@ class NemotronUltraBf16Dep32ModelingV2(DecoderModel):
         pool_row = {i: cm.layer_offsets[i] for i in d.attn_layers}
         conv = {i: cm.get_conv_states(i) for i in d.mamba_layers}
         ssm = {i: cm.get_ssm_states(i) for i in d.mamba_layers}
+        speculative = self._bind_speculative_state(cm, pool_row) if d.has_mtp else {}
         c0, s0 = conv[d.mamba_layers[0]], ssm[d.mamba_layers[0]]
         assert c0.shape[1:] == (d.conv_r, d.conv_kernel - 1), (
             f"conv state pool {tuple(c0.shape)}: expected [slots, {d.conv_r}, {d.conv_kernel - 1}]"
@@ -662,7 +835,32 @@ class NemotronUltraBf16Dep32ModelingV2(DecoderModel):
         assert md.effective_beam_width == 1, "beam search is not implemented"
         assert md.cache_indirection is None, "beam search is not implemented"
         assert not md.is_cross, "cross attention is not implemented"
-        self._bound = _Bound(cm, pool_row, conv, ssm)
+        self._bound = _Bound(cm, pool_row, conv, ssm, **speculative)
+
+    def _bind_speculative_state(self, cm, pool_row: dict) -> dict:
+        """The MTP module's KV pool row (added to `pool_row`) and the verify rows' Mamba2 views:
+        each layer's conv windows and replay history, the windows' row indices and the replay step
+        width. Under attention DP the draft layer's KV is the stack's manager's."""
+        d = self.dims
+        offsets = cm.layer_offsets
+        assert d.mtp_layer in offsets, (
+            f"the MTP module's attention is layer {d.mtp_layer}, which {type(cm).__name__} does "
+            "not map: the engine allocated no KV layer for the draft module"
+        )
+        pool_row[d.mtp_layer] = offsets[d.mtp_layer]
+        assert cm.is_speculative(), f"{type(cm).__name__} was built without speculative decoding"
+        replay = cm.get_replay_state_update_metadata()
+        assert replay is not None, (
+            f"{type(cm).__name__} keeps no Mamba2 replay history; the target verifies its Mamba2 "
+            f"rows with the replay state update only ({MAMBA_REPLAY_ENV} must not be 0)"
+        )
+        int_idx = cm.intermediate_state_indices
+        assert int_idx is not None, f"{type(cm).__name__} keeps no intermediate conv windows"
+        return dict(
+            mamba_cache={i: cm.mamba_layer_cache(i) for i in d.mamba_layers},
+            int_idx=int_idx,
+            replay_width=int(replay.replay_step_width),
+        )
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """One host-side integer read: a mixed batch goes to prefill, so prefill is the
@@ -718,45 +916,7 @@ class PrefillTarget:
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
         """Project the prepared metadata onto thop_attention's explicit batch state."""
-        return dict(
-            sequence_length=md.kv_lens_cuda_runtime,
-            host_past_key_value_lengths=md.kv_lens_runtime,
-            host_total_kv_lens=md.host_total_kv_lens,
-            context_lengths=md.prompt_lens_cuda_runtime,
-            host_context_lengths=md.prompt_lens_cpu_runtime,
-            host_request_types=md.host_request_types_runtime,
-            kv_cache_block_offsets=md.kv_cache_block_offsets,
-            host_kv_cache_pool_pointers=md.host_kv_cache_pool_pointers,
-            host_kv_cache_pool_mapping=md.host_kv_cache_pool_mapping,
-            workspace=md.effective_workspace,
-            tokens_per_block=md.tokens_per_block,
-            max_num_requests=md.max_num_requests,
-            max_context_length=md.max_context_length,
-            max_seq_len=md.max_seq_len,
-            num_contexts=md.num_contexts,
-            num_ctx_tokens=md.num_ctx_tokens,
-            trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
-            use_paged_context_fmha=md.use_paged_context_fmha,
-            beam_width=md.effective_beam_width,
-            cache_indirection=md.cache_indirection,
-            block_ids_per_seq=md.block_ids_per_seq,
-            max_context_q_len_override=md.max_context_q_len_override,
-            is_cross=md.is_cross,
-            is_spec_decoding_enabled=md.is_spec_decoding_enabled,
-            use_spec_decoding=md.use_spec_decoding,
-            is_spec_dec_tree=md.is_spec_dec_tree,
-            spec_decoding_generation_lengths=md.spec_decoding_generation_lengths,
-            spec_decoding_packed_mask=md.spec_decoding_packed_mask,
-            spec_decoding_bl_tree_mask_offset=md.spec_decoding_bl_tree_mask_offset,
-            spec_decoding_bl_tree_mask=md.spec_decoding_bl_tree_mask,
-            spec_decoding_target_max_draft_tokens=md.max_total_draft_tokens,
-            spec_bl_tree_first_sparse_mask_offset_kv=md.spec_bl_tree_first_sparse_mask_offset_kv,
-            num_sparse_topk=md.num_sparse_topk,
-            flash_mla_tile_scheduler_metadata=md.flash_mla_tile_scheduler_metadata,
-            flash_mla_num_splits=md.flash_mla_num_splits,
-            max_num_sequences=md.max_num_sequences,
-            force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
-        )
+        return _step_args(md)
 
     def forward(
         self,
@@ -927,28 +1087,33 @@ class PrefillTarget:
             )
             ssm_state[si_ctx] = final.to(ssm_state.dtype)
 
-        # Generation rows: one conv step and one recurrence step each.
+        # Generation rows: one conv step and one recurrence step each, or under speculative
+        # decoding each sequence's verify rows.
         if ns > nc:
-            # Activates the generation rows of xBC in place inside zxbcdt.
-            xbc_gen = causal_conv1d_update(
-                xbc[nct:live], conv_state, L.conv_w, L.conv_b, True, None, si_gen, _PAD_SLOT_ID
-            )
             ng = live - nct
-            selective_state_update(
-                ssm_state,
-                xbc_gen[:, :din].reshape(ng, heads, hd),
-                dt[nct:live][:, :, None].expand(ng, heads, hd),
-                L.A_hd,
-                xbc_gen[:, din : din + gn].reshape(ng, groups, st),
-                xbc_gen[:, din + gn :].reshape(ng, groups, st),
-                D=L.D_hd,
-                z=None,
-                dt_bias=L.dt_bias_hd,
-                dt_softplus=True,
-                state_batch_indices=si_gen,
-                pad_slot_id=_PAD_SLOT_ID,
-                out=y[nct:live],
-            )
+            p = _rows_per_seq(core, None, ns - nc, ng)
+            if p > 1:
+                _mamba_verify(core, L, i, zxbcdt[nct:live], y[nct:live], si_gen, mm, nc, ns - nc, p)
+            else:
+                # Activates the generation rows of xBC in place inside zxbcdt.
+                xbc_gen = causal_conv1d_update(
+                    xbc[nct:live], conv_state, L.conv_w, L.conv_b, True, None, si_gen, _PAD_SLOT_ID
+                )
+                selective_state_update(
+                    ssm_state,
+                    xbc_gen[:, :din].reshape(ng, heads, hd),
+                    dt[nct:live][:, :, None].expand(ng, heads, hd),
+                    L.A_hd,
+                    xbc_gen[:, din : din + gn].reshape(ng, groups, st),
+                    xbc_gen[:, din + gn :].reshape(ng, groups, st),
+                    D=L.D_hd,
+                    z=None,
+                    dt_bias=L.dt_bias_hd,
+                    dt_softplus=True,
+                    state_batch_indices=si_gen,
+                    pad_slot_id=_PAD_SLOT_ID,
+                    out=y[nct:live],
+                )
         if live < y.shape[0]:
             y[live:].zero_()
 
@@ -1026,45 +1191,7 @@ class DecodeTarget:
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
         """Project the prepared metadata onto thop_attention's explicit batch state."""
-        return dict(
-            sequence_length=md.kv_lens_cuda_runtime,
-            host_past_key_value_lengths=md.kv_lens_runtime,
-            host_total_kv_lens=md.host_total_kv_lens,
-            context_lengths=md.prompt_lens_cuda_runtime,
-            host_context_lengths=md.prompt_lens_cpu_runtime,
-            host_request_types=md.host_request_types_runtime,
-            kv_cache_block_offsets=md.kv_cache_block_offsets,
-            host_kv_cache_pool_pointers=md.host_kv_cache_pool_pointers,
-            host_kv_cache_pool_mapping=md.host_kv_cache_pool_mapping,
-            workspace=md.effective_workspace,
-            tokens_per_block=md.tokens_per_block,
-            max_num_requests=md.max_num_requests,
-            max_context_length=md.max_context_length,
-            max_seq_len=md.max_seq_len,
-            num_contexts=0,
-            num_ctx_tokens=0,
-            trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
-            use_paged_context_fmha=md.use_paged_context_fmha,
-            beam_width=md.effective_beam_width,
-            cache_indirection=md.cache_indirection,
-            block_ids_per_seq=md.block_ids_per_seq,
-            max_context_q_len_override=md.max_context_q_len_override,
-            is_cross=md.is_cross,
-            is_spec_decoding_enabled=md.is_spec_decoding_enabled,
-            use_spec_decoding=md.use_spec_decoding,
-            is_spec_dec_tree=md.is_spec_dec_tree,
-            spec_decoding_generation_lengths=md.spec_decoding_generation_lengths,
-            spec_decoding_packed_mask=md.spec_decoding_packed_mask,
-            spec_decoding_bl_tree_mask_offset=md.spec_decoding_bl_tree_mask_offset,
-            spec_decoding_bl_tree_mask=md.spec_decoding_bl_tree_mask,
-            spec_decoding_target_max_draft_tokens=md.max_total_draft_tokens,
-            spec_bl_tree_first_sparse_mask_offset_kv=md.spec_bl_tree_first_sparse_mask_offset_kv,
-            num_sparse_topk=md.num_sparse_topk,
-            flash_mla_tile_scheduler_metadata=md.flash_mla_tile_scheduler_metadata,
-            flash_mla_num_splits=md.flash_mla_num_splits,
-            max_num_sequences=md.max_num_sequences,
-            force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
-        )
+        return _step_args(md)
 
     def forward(
         self,
@@ -1086,7 +1213,8 @@ class DecodeTarget:
         window = md.max_seq_len
         all_rank_num_tokens = md.all_rank_num_tokens
 
-        # Every row is one generation token of its own sequence.
+        # Every sequence is one generation request: one row, or under speculative decoding its
+        # verify rows (the last accepted token, then the drafts).
         ns = md.num_seqs
         si = md.mamba_metadata.state_indices[:ns]
 
@@ -1095,6 +1223,7 @@ class DecodeTarget:
         else:
             h = inputs_embeds
         num_tokens = h.shape[0]
+        p = _rows_per_seq(core, kwargs.get("spec_metadata"), ns, num_tokens)
         attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
         lowm = 0 < num_tokens <= self._lowm_max_rows
         sk = (
@@ -1121,45 +1250,48 @@ class DecodeTarget:
                 else:
                     zxbcdt = cublas_mm(x, L.in_w)
                 z = zxbcdt[:, :din]
-                xbc = zxbcdt[:, din : din + conv_c]
-                dt = zxbcdt[:, din + conv_c :]
-                # Activates xBC in place inside zxbcdt.
-                xbc = causal_conv1d_update(
-                    xbc, conv_state, L.conv_w, L.conv_b, True, None, si, _PAD_SLOT_ID
-                )
                 y = torch.empty([num_tokens, heads, hd], dtype=h.dtype, device=h.device)
-                if fi_ssu:
-                    flashinfer_selective_state_update(
-                        ssm_state,
-                        xbc[:, :din].reshape(num_tokens, heads, hd),
-                        dt[:, :, None].expand(num_tokens, heads, hd),
-                        L.A_hd,
-                        xbc[:, din : din + gn].reshape(num_tokens, groups, st),
-                        xbc[:, din + gn :].reshape(num_tokens, groups, st),
-                        D=L.D_hd16,
-                        z=None,
-                        dt_bias=L.dt_bias_hd16,
-                        dt_softplus=True,
-                        state_batch_indices=si,
-                        pad_slot_id=_PAD_SLOT_ID,
-                        out=y,
-                    )
+                if p > 1:
+                    _mamba_verify(core, L, i, zxbcdt, y, si, md.mamba_metadata, 0, ns, p)
                 else:
-                    selective_state_update(
-                        ssm_state,
-                        xbc[:, :din].reshape(num_tokens, heads, hd),
-                        dt[:, :, None].expand(num_tokens, heads, hd),
-                        L.A_hd,
-                        xbc[:, din : din + gn].reshape(num_tokens, groups, st),
-                        xbc[:, din + gn :].reshape(num_tokens, groups, st),
-                        D=L.D_hd,
-                        z=None,
-                        dt_bias=L.dt_bias_hd,
-                        dt_softplus=True,
-                        state_batch_indices=si,
-                        pad_slot_id=_PAD_SLOT_ID,
-                        out=y,
+                    xbc = zxbcdt[:, din : din + conv_c]
+                    dt = zxbcdt[:, din + conv_c :]
+                    # Activates xBC in place inside zxbcdt.
+                    xbc = causal_conv1d_update(
+                        xbc, conv_state, L.conv_w, L.conv_b, True, None, si, _PAD_SLOT_ID
                     )
+                    if fi_ssu:
+                        flashinfer_selective_state_update(
+                            ssm_state,
+                            xbc[:, :din].reshape(num_tokens, heads, hd),
+                            dt[:, :, None].expand(num_tokens, heads, hd),
+                            L.A_hd,
+                            xbc[:, din : din + gn].reshape(num_tokens, groups, st),
+                            xbc[:, din + gn :].reshape(num_tokens, groups, st),
+                            D=L.D_hd16,
+                            z=None,
+                            dt_bias=L.dt_bias_hd16,
+                            dt_softplus=True,
+                            state_batch_indices=si,
+                            pad_slot_id=_PAD_SLOT_ID,
+                            out=y,
+                        )
+                    else:
+                        selective_state_update(
+                            ssm_state,
+                            xbc[:, :din].reshape(num_tokens, heads, hd),
+                            dt[:, :, None].expand(num_tokens, heads, hd),
+                            L.A_hd,
+                            xbc[:, din : din + gn].reshape(num_tokens, groups, st),
+                            xbc[:, din + gn :].reshape(num_tokens, groups, st),
+                            D=L.D_hd,
+                            z=None,
+                            dt_bias=L.dt_bias_hd,
+                            dt_softplus=True,
+                            state_batch_indices=si,
+                            pad_slot_id=_PAD_SLOT_ID,
+                            out=y,
+                        )
                 yn = rms_norm_gated_grouped(
                     y.reshape(num_tokens, din), z, L.gnorm, eps, d.norm_group
                 )
@@ -1240,6 +1372,213 @@ class DecodeTarget:
         return x
 
 
+class _MtpViews(NamedTuple):
+    """The MTP module's weights, as the views its step reads."""
+
+    enorm: torch.Tensor
+    hnorm: torch.Tensor
+    eh_proj: torch.Tensor
+    attn_norm: torch.Tensor
+    qkv: torch.Tensor
+    o: torch.Tensor
+    moe_norm: torch.Tensor
+    gate: torch.Tensor
+    fc1_lat: torch.Tensor
+    fc2_lat: torch.Tensor
+    sh_up: torch.Tensor
+    sh_down: torch.Tensor
+    final_norm: torch.Tensor
+    # The engine's MoE layer at the draft layer's index.
+    experts: nn.Module
+
+
+class MtpTarget:
+    """The checkpoint's MTP module, one draft step per call of the engine's MTP-Eagle worker, on
+    the metadata as the worker rewrote it for that step: the first over every row of the stack's
+    step (a context request's prompt, a generation request's verify rows), the later ones over one
+    row per request.
+
+    One `*E` step, as the checkpoint stacks it: `eh_proj` over the normed embedding of the
+    worker's shifted tokens and the normed stack output opens a residual stream, an attention
+    sublayer (its KV at the draft layer, `num_hidden_layers`) and a LatentMoE sublayer follow,
+    each pre-normed and added back, and the final norm closes it; the worker projects the result
+    with the shared `lm_head`. Under attention DP every rank runs every draft step, so the MoE
+    layer's exchange stays in step. Generation-only steps take the decode target's GEMM dispatch
+    by row count; a step with context rows runs cublas_mm, as the prefill target does."""
+
+    def __init__(self, core: NemotronUltraBf16Dep32ModelingV2) -> None:
+        self.core = core
+        cfg = core.model_config.pretrained_config
+        self._eps = cfg.layer_norm_epsilon
+        w = core.w
+        self._m = _MtpViews(
+            enorm=w["mtp_enorm"],
+            hnorm=w["mtp_hnorm"],
+            eh_proj=w["mtp_eh_proj_w"].t(),
+            attn_norm=w["mtp_attn_norm"],
+            qkv=w["mtp_qkv_w"].t(),
+            o=w["mtp_o_w"].t(),
+            moe_norm=w["mtp_moe_norm"],
+            gate=w["mtp_gate_w"].t(),
+            fc1_lat=w["mtp_fc1_lat_w"].t(),
+            fc2_lat=w["mtp_fc2_lat_w"].t(),
+            sh_up=w["mtp_sh_up_w"].t(),
+            sh_down=w["mtp_sh_down_w"].t(),
+            final_norm=w["mtp_final_norm"],
+            experts=core.routed_experts[str(core.dims.mtp_layer)],
+        )
+        self._lowm_max_rows = core.lowm_max_rows
+        self._moe_front_first = core.moe_front_first
+        self._splitk_max_rows = core.splitk_max_rows
+        self._splitk_projections = core.splitk_projections
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        md: TrtllmAttentionMetadata,
+        all_rank_num_tokens: list,
+    ) -> torch.Tensor:
+        core = self.core
+        d = core.dims
+        M = self._m
+        eps = self._eps
+        bound = core._bound
+        assert bound is not None and md.kv_cache_manager is bound.cm, (
+            "the draft step runs on another KV cache manager than the one the stack's step bound; "
+            "under attention DP the draft layer's KV is the stack's manager's"
+        )
+        num_tokens = input_ids.shape[0]
+        assert hidden_states.shape == (num_tokens, d.hidden), (
+            f"the draft step got {num_tokens} tokens and hidden states "
+            f"{tuple(hidden_states.shape)}; the MTP module reads one stack output row per token"
+        )
+        gen_only = md.num_contexts == 0
+        lowm = gen_only and 0 < num_tokens <= self._lowm_max_rows
+        sk = (
+            self._splitk_projections
+            if gen_only and not lowm and 0 < num_tokens <= self._splitk_max_rows
+            else frozenset()
+        )
+        pdl = core.pdl
+
+        def proj(x: torch.Tensor, weight: torch.Tensor, name: str, low_m: bool) -> torch.Tensor:
+            # The decode target's choice per projection: the low-M kernel for the K = 8192 ones.
+            if low_m and lowm:
+                return flashinfer_direct_bf16_gemm(x, weight, pdl)
+            if name in sk:
+                return flashinfer_splitk_bf16_gemm(x, weight, pdl)
+            return cublas_mm(x, weight)
+
+        # Rejection sampling fills the accepted-token slots past a request's accepted count with
+        # -1; those rows of the first draft step feed nothing the worker keeps, so they read row 0.
+        e = nn.functional.embedding(input_ids.clamp_min(0), core.w["embed"])
+        fused = torch.cat(
+            [flashinfer_rmsnorm(e, M.enorm, eps), flashinfer_rmsnorm(hidden_states, M.hnorm, eps)],
+            dim=-1,
+        )
+        residual = cublas_mm(fused, M.eh_proj)
+        # Attention sublayer.
+        x = flashinfer_rmsnorm(residual, M.attn_norm, eps)
+        qkv = proj(x, M.qkv, "qkv", True)
+        attn_out = torch.empty([num_tokens, d.q_width_r], dtype=x.dtype, device=x.device)
+        attn_out = thop_attention(
+            q=qkv,
+            output=attn_out,
+            local_layer_idx=bound.pool_row[d.mtp_layer],
+            num_heads=d.q_heads_r,
+            num_kv_heads=d.kv_heads,
+            head_size=d.head_dim,
+            attention_window_size=md.max_seq_len,
+            **_step_args(md),
+            **_CALL_CONSTANTS,
+        )
+        out = proj(attn_out, M.o, "o_proj", False)
+        x, residual = flashinfer_fused_add_rmsnorm(out, residual, M.moe_norm, eps)
+        # LatentMoE sublayer: the shared expert on the side stream beside the routed experts.
+        side = core.side_stream
+        main = torch.cuda.current_stream()
+        if self._moe_front_first:
+            logits = cublas_mm(x, M.gate, out_dtype=torch.float32)
+            xl = proj(x, M.fc1_lat, "fc1_latent", True)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            u = proj(x, M.sh_up, "shared_up", True)
+            a = torch.square(torch.relu(u))
+            shared = proj(a, M.sh_down, "shared_down", False)
+        if not self._moe_front_first:
+            logits = cublas_mm(x, M.gate, out_dtype=torch.float32)
+            xl = proj(x, M.fc1_lat, "fc1_latent", True)
+        routed = M.experts(
+            xl,
+            logits,
+            all_rank_num_tokens=all_rank_num_tokens,
+            use_dp_padding=False,
+        )
+        out = proj(routed, M.fc2_lat, "fc2_latent", False)
+        main.wait_stream(side)
+        out = out + shared
+        x, _ = flashinfer_fused_add_rmsnorm(out, residual, M.final_norm, eps)
+        return x
+
+
+class _MtpLayer:
+    """The worker's handle on the MTP module (`draft_model.mtp_layers[0]`): its draft step and the
+    shared head. Not an `nn.Module`: the module's weights live in the stack's table, which loads
+    and refits them; a second registration would break that table's coverage checks."""
+
+    def __init__(self, core: NemotronUltraBf16Dep32ModelingV2, logits_processor) -> None:
+        self.core = core
+        self.logits_processor = logits_processor
+
+    def __call__(self, *args, **kwargs) -> torch.Tensor:
+        return self.forward(*args, **kwargs)
+
+    def shared_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: nn.Module,
+        attn_metadata: AttentionMetadata,
+        return_context_logits: bool = False,
+    ) -> torch.Tensor:
+        """The draft logits: the shared `lm_head` over the module's output, fp32."""
+        return self.logits_processor.forward(
+            hidden_states, lm_head, attn_metadata, return_context_logits
+        )
+
+    def forward(
+        self,
+        embed_tokens: torch.Tensor,
+        all_rank_num_tokens: list,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        spec_metadata=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """One draft step. `embed_tokens` is the stack's embedding, read through the core;
+        `position_ids` are unused (the model has no positional encoding)."""
+        assert not kwargs, f"the worker passed {sorted(kwargs)}, which the MTP module does not take"
+        target = self.core._mtp
+        assert target is not None, "the MTP module's views are built by post_load_weights"
+        return target.forward(input_ids, hidden_states, attn_metadata, all_rank_num_tokens)
+
+
+class _DraftModel:
+    """The worker's handle on the drafter (`draft_model`): the MTP module, the embedding it reads
+    (through the core, since materialization replaces the meta tensors) and the shared `lm_head`."""
+
+    def __init__(self, core: NemotronUltraBf16Dep32ModelingV2, lm_head, logits_processor) -> None:
+        self.core = core
+        self.mtp_layers = [_MtpLayer(core, logits_processor)]
+        self.lm_head = lm_head
+
+    @property
+    def embed_tokens(self) -> torch.Tensor:
+        return self.core.w["embed"]
+
+
 @disable_v2_by_default
 class ModelingV2Nemotron3UltraBf16Sm10xDep32(
     DecoderModelForCausalLM[NemotronUltraBf16Dep32ModelingV2, PretrainedConfig]
@@ -1253,6 +1592,93 @@ class ModelingV2Nemotron3UltraBf16Sm10xDep32(
             config=model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
+        )
+        # Split speculative decoding: the engine's MTP-Eagle worker verifies, accepts, commits the
+        # recurrent state and drafts with the MTP module after the stack's forward. The module's
+        # weights are the checkpoint's own: no separate draft checkpoint or config.
+        self.spec_config = getattr(model_config, "spec_config", None)
+        self.draft_config = None
+        self.draft_model = None
+        self.spec_worker = None
+        self.use_separate_draft_kv_cache = False
+        # Read by the engine: the one-engine fast paths are not validated on this target.
+        self.spec_decode_fast_paths = False
+        if self.spec_config is not None:
+            self.draft_model = _DraftModel(self.model, self.lm_head, self.logits_processor)
+            # Must match the resource manager's decision; under attention DP it maps the draft
+            # layer in the stack's manager either way.
+            self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(self.spec_config)
+            self.spec_worker = get_spec_worker(
+                self.spec_config,
+                model_config,
+                model_config.mapping.mapping_for_full_rows(),
+                use_separate_draft_kv_cache=self.use_separate_draft_kv_cache,
+            )
+            assert self.spec_worker is not None, (
+                f"the engine resolved no speculative worker for {self.spec_config.spec_dec_mode!r}"
+            )
+            self.spec_worker.set_draft_model(self.draft_model)
+            self.spec_worker.set_target_model(self)
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.IntTensor | None = None,
+        position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        return_context_logits: bool = False,
+        spec_metadata=None,
+        lora_params: dict | None = None,
+        **kwargs,
+    ):
+        """One engine step. Under speculative decoding: the stack, then the worker on the verified
+        rows' logits and the stack's output (acceptance, the commit, the draft loop)."""
+        if self.spec_worker is None:
+            return super().forward(
+                attn_metadata,
+                input_ids,
+                position_ids,
+                inputs_embeds,
+                return_context_logits,
+                spec_metadata,
+                lora_params,
+                **kwargs,
+            )
+        assert spec_metadata is not None, "a speculative worker is built but no spec_metadata came"
+        hidden_states = self.model(
+            input_ids=input_ids,
+            attn_metadata=attn_metadata,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            spec_metadata=spec_metadata,
+            lora_params=lora_params,
+        )
+        # A breakable prefill CUDA graph pads the step to its bucket; the worker reads the rows
+        # per request, so it gets the step's own rows only.
+        if attn_metadata.padded_num_tokens is not None:
+            n = attn_metadata.num_tokens
+            hidden_states = hidden_states[:n]
+            if input_ids is not None:
+                input_ids = input_ids[:n]
+            if position_ids is not None:
+                position_ids = position_ids[..., :n]
+        logits = self.spec_worker.target_logits(
+            hidden_states[spec_metadata.gather_ids],
+            self.lm_head,
+            self.logits_processor,
+            attn_metadata,
+            spec_metadata,
+            self.draft_model,
+        )
+        return self.spec_worker(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            logits=logits,
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            draft_model=self.draft_model,
+            resource_manager=kwargs.get("resource_manager"),
         )
 
     def load_weights(self, weights, weight_mapper=None, allow_partial_loading: bool = False):
