@@ -2,7 +2,7 @@
 
 Before choosing a parallelism layout or prioritizing kernel optimizations, we need a principled analytical framework that answers three questions: **what is the hardware Speed-of-Light (SOL) lower bound, where is the real execution losing time relative to that bound, and which optimization direction actually moves end-to-end RL rollout time?**
 
-In standard online serving, SOL analysis is typically performed at a fixed target concurrency $C$ derived from an SLA, producing a single-point roofline and a static TPOT–throughput Pareto curve. For agentic RL rollouts, however, **fixed-concurrency SOL analysis is structurally the wrong lens**. In this section, we lay out the methodology we use to extend SOL analysis to dynamic-concurrency RL workloads—covering why dynamic modeling is necessary, what emerges when reconciling SOL against real `nsys` traces, and how those diagnostics translate directly into an optimization roadmap.
+In standard online serving, SOL analysis is typically performed at a fixed target concurrency $C$ derived from an SLA, producing a single-point roofline and a static TPOT–throughput Pareto curve. For agentic RL rollouts, however, **fixed-concurrency SOL analysis is structurally the wrong lens**. In this section, we lay out the methodology we use to extend SOL analysis to dynamic-concurrency RL workloads—covering why dynamic modeling is necessary, how we project SOL across dynamic concurrency to guide topology selection, what emerges when reconciling SOL against real `nsys` traces, and how those diagnostics translate directly into an optimization roadmap.
 
 ---
 
@@ -53,30 +53,9 @@ Three modeling rules keep the baseline trustworthy:
 
 ---
 
-### Step 2: Reconcile SOL Against Real `nsys` Traces — What the Mapping Reveals
+### Step 2: Project SOL Across Dynamic RL Concurrency
 
-Once the theoretical table is built, we capture targeted per-iteration `nsys` traces alongside runtime iteration logs, align each trace to its exact real shape (`num_scheduled_requests` rather than padded `num_generation_tokens`, actual KV length, and per-layer sums across MoE chunks before taking cross-layer p50), and join `Measured` timings against `SOL`.
-
-This SOL-to-`nsys` mapping systematically exposes **four classes of findings** that raw profiling alone often misdiagnoses:
-
-1. **GPU vs. Host Bottleneck Separation — and Looking Beyond** `p50` **to** `p95`
-
-   Comparing `GPU Forward` time against `Step Cadence` (start-to-start iteration interval) quantifies how much host time is exposed on the critical path. Crucially, because a dynamic RL workload involves intermittent request arrivals, new-request KV-cache setup, and sporadic worker stalls, **inspecting** `p50` **alone often masks real issues**: decode server host overhead may look invisible at the median when most iterations are steady GPU-bound steps, yet jump out immediately at `p95` **/** `p99`. Tracking tail percentiles (`p95`) alongside the aggregate exposed host share (`(Cadence − GPU Forward) / Cadence`) lets us both *surface* intermittent host/scheduling stalls that `p50` hides and *size* their true cumulative impact before deciding whether effort belongs on the host or the GPU.
-2. **Overlap and PDL Spin-Wait Artifacts**
-
-   Recording `Kernel Sum`, `Kernel Union`, and `GPU Span` side by side catches misleading kernel timings. Even on a single CUDA stream, Programmatic Dependent Launch (PDL) launches dependent kernels early and spins inside `cudaGridDependencySynchronize`, causing `Kernel Sum` to substantially exceed `GPU Span`. Without checking `Kernel Sum` vs. `GPU Span`, waiting kernels look artificially expensive and attract wasted optimization effort.
-3. **Cross-Rank Synchronization vs. Local Compute Slowness**
-
-   Under DEP/EP, All-to-All and pre-A2A preparation kernels absorb cross-rank barrier waiting. When a measured A2A or prep kernel sits far below NVLink/HBM SOL on one rank, comparing across ranks distinguishes true communication inefficiency from DP load imbalance or single-rank stalls forcing all peers to wait.
-4. **Actionable Kernel Gaps and Non-Additive Headroom**
-
-   Computing `Current SOL % = SOL / Measured` and `Gap = Measured - SOL` per row cleanly separates operators already near hardware limits from genuine inefficiencies—such as low-M dense GEMMs missing split-K, CUDA Graph padding activating unused experts at low batch sizes, MoE chunking repeatedly reloading weights, or un-fused small glue kernels. Grouping rows into **Optimization Areas** with dependency-adjusted **OAT (One-At-a-Time) headroom** reveals the true theoretical ceiling of each direction—while enforcing the discipline that OAT upper bounds are **not linearly additive**.
-
----
-
-### Step 3: Project SOL Across Dynamic RL Concurrency
-
-With a calibrated model in hand, we sweep `Concurrency (1 → C_max) × Parallelism` (e.g., `DEP32`, `DEP16`, `TEP8`) while enforcing a hard **HBM capacity check** (`HBM − Weights − Reserve` vs. `KV Cache + recurrent/Mamba state`). Sweeping the full dynamic range exposes structural crossovers invisible at any single concurrency point—for instance, on 32-GPU decode:
+With a parameterized SOL model in hand, we sweep `Concurrency (1 → C_max) × Parallelism` (e.g., `DEP32`, `DEP16`, `TEP8`) while enforcing a hard **HBM capacity check** (`HBM − Weights − Reserve` vs. `KV Cache + recurrent/Mamba state`). Sweeping the full dynamic range exposes structural crossovers invisible at any single concurrency point—for instance, on 32-GPU decode:
 
 | Total Concurrency $C$ | `1×DEP32` | `2×DEP16` ($C/2$ per engine) | `4×TEP8` ($C/4$ per engine) |
 |---:|---:|---:|---:|
@@ -115,8 +94,29 @@ Projecting the same trace under both lenses shows why choosing the right objecti
 
 Finally, we apply two reality checks to the weighted projection:
 
-1. **Fixed-overhead sensitivity ($+\delta$):** re-evaluate the table with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL so narrow theoretical wins that vanish in practice are filtered out early.
+1. **Fixed-overhead sensitivity ($+\delta$):** re-evaluate the table with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
 2. **Critical-path straggler & Prefill capacity checks:** remember that Time Share still approximates the slowest trajectory (whose total time also includes non-GPU tool/sandbox latency and whose burst acceleration shifts when the tail begins), and size **Prefill separately**—where heavy multi-turn prefix reuse makes **prefix-cache conversation capacity** (where a shared DEP pool caches ~$3.5\times$ more conversations per GPU than `TEP8`) and scheduling/KV-transfer overhead far more decisive than compute SOL.
+
+---
+
+### Step 3: Reconcile SOL Against Real `nsys` Traces — What the Mapping Reveals
+
+Once the dynamic sweep narrows down the target topology and identifies which concurrency regimes dominate (burst vs. tail), we capture targeted per-iteration `nsys` traces alongside runtime iteration logs, align each trace to its exact real shape (`num_scheduled_requests` rather than padded `num_generation_tokens`, actual KV length, and per-layer sums across MoE chunks before taking cross-layer p50), and join `Measured` timings against `SOL`.
+
+This SOL-to-`nsys` mapping systematically exposes **four classes of findings** that raw profiling alone often misdiagnoses:
+
+1. **GPU vs. Host Bottleneck Separation — and Looking Beyond** `p50` **to** `p95`
+
+   Comparing `GPU Forward` time against `Step Cadence` (start-to-start iteration interval) quantifies how much host time is exposed on the critical path. Crucially, because a dynamic RL workload involves intermittent request arrivals, new-request KV-cache setup, and sporadic worker stalls, **inspecting** `p50` **alone often masks real issues**: decode server host overhead may look invisible at the median when most iterations are steady GPU-bound steps, yet jump out immediately at `p95` **/** `p99`. Tracking tail percentiles (`p95`) alongside the aggregate exposed host share (`(Cadence − GPU Forward) / Cadence`) lets us both *surface* intermittent host/scheduling stalls that `p50` hides and *size* their true cumulative impact before deciding whether effort belongs on the host or the GPU.
+2. **Overlap and PDL Spin-Wait Artifacts**
+
+   Recording `Kernel Sum`, `Kernel Union`, and `GPU Span` side by side catches misleading kernel timings. Even on a single CUDA stream, Programmatic Dependent Launch (PDL) launches dependent kernels early and spins inside `cudaGridDependencySynchronize`, causing `Kernel Sum` to substantially exceed `GPU Span`. Without checking `Kernel Sum` vs. `GPU Span`, waiting kernels look artificially expensive and attract wasted optimization effort.
+3. **Cross-Rank Synchronization vs. Local Compute Slowness**
+
+   Under DEP/EP, All-to-All and pre-A2A preparation kernels absorb cross-rank barrier waiting. When a measured A2A or prep kernel sits far below NVLink/HBM SOL on one rank, comparing across ranks distinguishes true communication inefficiency from DP load imbalance or single-rank stalls forcing all peers to wait.
+4. **Actionable Kernel Gaps and Non-Additive Headroom**
+
+   Computing `Current SOL % = SOL / Measured` and `Gap = Measured - SOL` per row cleanly separates operators already near hardware limits from genuine inefficiencies—such as low-M dense GEMMs missing split-K, CUDA Graph padding activating unused experts at low batch sizes, MoE chunking repeatedly reloading weights, or un-fused small glue kernels. Grouping rows into **Optimization Areas** with dependency-adjusted **OAT (One-At-a-Time) headroom** reveals the true theoretical ceiling of each direction—while enforcing the discipline that OAT upper bounds are **not linearly additive**.
 
 ---
 
