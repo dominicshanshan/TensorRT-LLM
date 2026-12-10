@@ -3306,6 +3306,21 @@ class DecodingBaseConfig(StrictBaseModel):
         "any of these is rejected at admission rather than silently decoded "
         "without them.")
 
+    return_logprobs: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "If true, one-model speculative decoding returns the log probability of each "
+        "generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the "
+        "verify step reads it off the target logits row of the token's position, for an "
+        "accepted draft token and for the target's own token alike. Off by default "
+        "because the verify step then computes it on every step (CUDA graphs capture a "
+        "fixed computation) and selects the target tokens from the gathered logits rather "
+        "than from vocabulary shards. While off, a request that asks for logprobs is "
+        "rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model "
+        "workers without relaxed acceptance; top logprobs (logprobs > 0) and the "
+        "processed logprobs_mode are rejected at admission.")
+
     spec_dec_variant: PositiveInt = Field(
         default=1,
         description=
@@ -10604,8 +10619,9 @@ class TorchLlmArgs(BaseLlmArgs):
                               and spec_config.draft_is_embedded_in_target
                               and self.pipeline_parallel_size == 1)
         # Batches never select temperature_only with rejection sampling,
-        # penalties or a watermark.
+        # penalties, logprobs or a watermark.
         if (spec_config.use_rejection_sampling or spec_config.enable_penalty
+                or spec_config.return_logprobs
                 or self.watermark_config is not None
                 or not (dspark_temperature or supports_sharded_target_sampling(
                     spec_config,
@@ -10616,8 +10632,8 @@ class TorchLlmArgs(BaseLlmArgs):
                 "cuda_graph_config.sampling_variants lists 'temperature_only', which "
                 "needs MTP-Eagle one-model decoding with tensor parallelism and without "
                 "attention DP or relaxed acceptance, or an embedded DSpark draft without "
-                "pipeline parallelism, and no rejection sampling, penalties or watermark_config"
-            )
+                "pipeline parallelism, and no rejection sampling, penalties, return_logprobs or "
+                "watermark_config")
         return self
 
     @model_validator(mode="after")

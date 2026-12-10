@@ -677,6 +677,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         # acceptance path (scans for thinking-phase tokens); ignored otherwise.
         accepted_tokens, num_accepted_tokens = self.sample_and_accept_draft_tokens(
             input_ids, logits, attn_metadata, spec_metadata)
+        logprob_outputs = self._token_logprob_outputs(raw_logits,
+                                                      accepted_tokens,
+                                                      num_contexts,
+                                                      spec_metadata)
 
         # The accepted token count decides which recurrent states written by
         # the verification are valid; the cache keeps those.
@@ -785,6 +789,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             'new_tokens_lens': num_accepted_tokens,
             'next_draft_tokens': next_draft_tokens,
             'next_new_tokens': next_new_tokens,
+            **logprob_outputs,
         }
 
     def _forward_external_shared_target_kv_draft_loop(
