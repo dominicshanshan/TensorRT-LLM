@@ -59,6 +59,7 @@ from ...watermark.sampling import gumbel_sample_from_probs, keyed_recovery
 from ..pyexecutor.sampler import penalties as penalty_ops
 from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
+from ..pyexecutor.sampler.ops.triton import selected_raw_logprobs
 from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
 from ..pyexecutor.sampler.sampler_common import request_random_seed
@@ -105,12 +106,13 @@ def _temperature_only(spec_metadata, temperature_capable: bool) -> bool:
     the batch samples, every sampled row can be drawn on the sharded logits
     (temperature only, no seed of its own, a temperature at or above the
     greedy threshold), and the batch takes neither
-    rejection sampling nor penalties. Seeded rows keep main's per-row Philox
-    streams on the stock sampler."""
+    rejection sampling, penalties nor logprobs. Seeded rows keep main's per-row
+    Philox streams on the stock sampler."""
     return bool(spec_metadata.temperature_only_graphs and temperature_capable
                 and not spec_metadata.is_all_greedy_sample
                 and not spec_metadata.use_rejection_sampling
-                and not spec_metadata.enable_penalty)
+                and not spec_metadata.enable_penalty
+                and not getattr(spec_metadata, "return_logprobs", False))
 
 
 def _set_temperature_only(spec_metadata, all_temperature_only: bool) -> None:
@@ -887,6 +889,10 @@ class SpecMetadata:
     # Whether the occurrence penalties are enabled (deploy-time; from
     # DecodingBaseConfig.enable_penalty). Gates the occurrence workspace allocation.
     enable_penalty: bool = False
+    # Whether the verify step computes the accepted tokens' log probabilities (deploy-time;
+    # spec_sampler_base.returns_token_logprobs of the spec config). Their computation reads
+    # the gathered target logits, so it also keeps the target tokens off the vocab shards.
+    return_logprobs: bool = False
     # Text watermarking: set from TorchLlmArgs.watermark_config, None when it is off. Its device
     # state is allocated by prepare_watermark_buffers.
     watermark: Optional[WatermarkSpecState] = None
@@ -2050,6 +2056,52 @@ def _padded_gen_draft_tokens(spec_metadata: SpecMetadata, num_gens: int,
     ).to(torch.int32)
 
 
+def accepted_token_logprobs(
+        logits: torch.Tensor, accepted_tokens: torch.Tensor,
+        num_contexts: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The raw log probabilities of the accepted tokens under the target logits, and their ranks.
+
+    ``logits`` is the layout uniform acceptance reads: one row per context request (its last
+    position), then ``accepted_tokens.shape[1]`` rows per generation request. A request's
+    token ``j`` was verified or sampled at its row ``j``, so its log probability is
+    ``log_softmax(logits[row])[token]``, whether it is an accepted draft token, a rejection
+    sample or the target's bonus token: the raw log probability ``TorchSampler`` returns
+    (``LogprobMode.RAW``).
+
+    Returns float32 log probabilities and int32 zero-based ranks (how many tokens are strictly
+    more likely), both shaped like ``accepted_tokens``. Entries past a request's accepted
+    tokens, and past the first one of a context request, are meaningless. Static shapes and no
+    host synchronization, so a CUDA graph can capture it.
+    """
+    if not isinstance(logits, torch.Tensor):
+        raise TypeError(
+            "the accepted tokens' logprobs need the gathered target logits")
+    if logits.dim() == 1:
+        logits = logits.unsqueeze(0)
+    batch_size, width = accepted_tokens.shape
+    num_gens = batch_size - num_contexts
+    if logits.shape[0] != num_contexts + num_gens * width:
+        raise ValueError(
+            f"{logits.shape[0]} target logits rows do not match {num_contexts} context and "
+            f"{num_gens} generation requests of {width} rows each")
+    # The kernel reads float32 rows with unit stride.
+    logits = logits.float()
+    if logits.stride(-1) != 1:
+        logits = logits.contiguous()
+    device = logits.device
+    request = torch.arange(batch_size, dtype=torch.int64,
+                           device=device).unsqueeze(-1)
+    position = torch.arange(width, dtype=torch.int64, device=device)
+    rows = torch.where(
+        request < num_contexts, request,
+        num_contexts + (request - num_contexts) * width + position)
+    # Entries past the accepted tokens may hold any value; keep their reads in the vocabulary.
+    tokens = accepted_tokens.clamp(0, logits.shape[-1] - 1).to(torch.int64)
+    values, ranks, _, _ = selected_raw_logprobs(logits, rows.flatten(),
+                                                tokens.flatten(), 0)
+    return values.view(batch_size, width), ranks.view(batch_size, width)
+
+
 class SpecWorkerBase(nn.Module, ABC):
     """
     Base class for speculative decoding workers.
@@ -2386,8 +2438,10 @@ class SpecWorkerBase(nn.Module, ABC):
             return False
         if not self._shard_selection_allowed(spec_metadata):
             return False
-        # Penalties and guided decoding rewrite the full-vocab logits.
-        if spec_metadata.enable_penalty or self.guided_decoder is not None:
+        # Penalties and guided decoding rewrite the full-vocab logits, and the
+        # accepted tokens' logprobs read them.
+        if (spec_metadata.enable_penalty or self.guided_decoder is not None
+                or getattr(spec_metadata, "return_logprobs", False)):
             return False
         if not self._verifies_target_by_argmax():
             return False
@@ -2508,6 +2562,24 @@ class SpecWorkerBase(nn.Module, ABC):
         Subclasses should override this property.
         """
 
+    @staticmethod
+    def _token_logprob_outputs(logits, accepted_tokens, num_contexts: int,
+                               spec_metadata) -> dict[str, torch.Tensor]:
+        """The step's ``new_tokens_logprobs`` and ``new_tokens_logprob_ranks`` outputs
+        (``accepted_token_logprobs``) where the deploy returns logprobs, else none.
+
+        ``logits`` are the target logits before the requests' logits edits, which
+        acceptance applies to a copy, so the values are the raw log probabilities.
+        """
+        if not getattr(spec_metadata, "return_logprobs", False):
+            return {}
+        values, ranks = accepted_token_logprobs(logits, accepted_tokens,
+                                                num_contexts)
+        return {
+            'new_tokens_logprobs': values,
+            'new_tokens_logprob_ranks': ranks
+        }
+
     def skip_forward(
         self,
         input_ids,
@@ -2539,13 +2611,20 @@ class SpecWorkerBase(nn.Module, ABC):
         next_new_tokens = torch.empty((batch_size, (self.max_draft_len + 1)),
                                       dtype=torch.int,
                                       device=logits.device)
-        return {
+        outputs = {
             'logits': logits,
             'new_tokens': accepted_tokens,
             'new_tokens_lens': num_accepted_tokens,
             'next_draft_tokens': next_draft_tokens,
             'next_new_tokens': next_new_tokens
         }
+        if getattr(spec_metadata, "return_logprobs", False):
+            outputs['new_tokens_logprobs'] = torch.zeros(accepted_tokens.shape,
+                                                         dtype=torch.float32,
+                                                         device=logits.device)
+            outputs['new_tokens_logprob_ranks'] = torch.zeros_like(
+                accepted_tokens)
+        return outputs
 
     def skip_drafting(
         self,
@@ -2627,13 +2706,17 @@ class SpecWorkerBase(nn.Module, ABC):
                                       device=logits.device)
         next_new_tokens[:, 0] = target_tokens
 
-        return {
+        outputs = {
             'logits': logits,
             'new_tokens': accepted_tokens,
             'new_tokens_lens': num_accepted_tokens,
             'next_draft_tokens': next_draft_tokens,
             'next_new_tokens': next_new_tokens
         }
+        outputs.update(
+            self._token_logprob_outputs(logits, accepted_tokens, num_contexts,
+                                        spec_metadata))
+        return outputs
 
     def set_guided_decoder(self,
                            guided_decoder: "CapturableGuidedDecoder") -> bool:

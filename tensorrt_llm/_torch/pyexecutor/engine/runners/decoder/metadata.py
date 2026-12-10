@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
 )
 from tensorrt_llm._torch.speculative import SpecMetadata, get_spec_metadata
 from tensorrt_llm._torch.speculative.interface import supports_sharded_target_sampling
+from tensorrt_llm._torch.speculative.spec_sampler_base import returns_token_logprobs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -349,9 +350,9 @@ def supports_temperature_only_graphs(config: DecoderRunnerConfig, mapping: Mappi
     draws temperature-only target tokens on the LM head's vocabulary shard, on the MTP-Eagle fast
     paths or through the stock workers' vocab-parallel selection."""
     # It draws the sampled rows on vocabulary-sharded logits without the watermark, so a
-    # watermark configuration keeps the ordinary sampler. With rejection sampling or penalties
-    # (deploy-time switches of the spec config) no batch selects it (_temperature_only), so
-    # capturing it would only add a warmup pass per shape.
+    # watermark configuration keeps the ordinary sampler. With rejection sampling, penalties or
+    # logprobs (deploy-time switches of the spec config) no batch selects it (_temperature_only),
+    # so capturing it would only add a warmup pass per shape.
     spec_config = config.spec_config
     return (
         config.cuda_graph_config is not None
@@ -360,6 +361,7 @@ def supports_temperature_only_graphs(config: DecoderRunnerConfig, mapping: Mappi
         and spec_config is not None
         and not spec_config.use_rejection_sampling
         and not spec_config.enable_penalty
+        and not returns_token_logprobs(spec_config)
         and (
             config.spec_samples_sharded_temperature
             or (

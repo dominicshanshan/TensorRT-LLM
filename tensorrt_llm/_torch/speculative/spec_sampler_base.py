@@ -31,7 +31,8 @@ import torch
 from ..._device_copy import DeviceCopyBuffer
 from ..._utils import current_cuda_stream, prefer_pinned
 from ...bindings.executor import FinishReason
-from ...sampling_params import SamplingParams
+from ...executor.logprobs import Logprob
+from ...sampling_params import LogprobMode, SamplingParams
 from ..kernels.spec_step_copies import op as spec_step_copies
 from ..modules.multi_stream_utils import _record_stream
 from ..pyexecutor.llm_request import LlmRequest, LlmRequestState, get_draft_token_length
@@ -120,6 +121,31 @@ PENALTY_MODE_MSG = (
     "repetition_penalty / presence_penalty / frequency_penalty are not supported with this "
     "speculative decoding mode (SA). Drop the penalties, or disable speculative decoding."
 )
+# Generation logprobs are served only where the deploy opted into computing them in the verify
+# step, and by the workers that compute them.
+LOGPROBS_DISABLED_MSG = (
+    "logprobs require 'return_logprobs: true' in the speculative decoding config when using "
+    "one-model speculative decoding. Enable that flag, drop logprobs from the request, or "
+    "disable speculative decoding."
+)
+LOGPROBS_MODE_MSG = (
+    "logprobs are supported with one-model speculative decoding only by the linear Eagle3 and "
+    "MTP-Eagle modes without relaxed acceptance for thinking. Drop logprobs from the request, or "
+    "disable speculative decoding."
+)
+LOGPROBS_TOP_K_MSG = (
+    "Top logprobs (logprobs > 0) are not supported with one-model speculative decoding, which "
+    "returns the sampled token's logprob only. Request logprobs=0, or disable speculative "
+    "decoding."
+)
+LOGPROBS_PROCESSED_MSG = (
+    "logprobs_mode='processed' is not supported with one-model speculative decoding, which "
+    "returns raw logprobs. Request logprobs_mode='raw', or disable speculative decoding."
+)
+LOGPROBS_NOT_RETURNED_MSG = (
+    "The speculative decoding config sets 'return_logprobs: true', but this model's speculative "
+    "worker returned no 'new_tokens_logprobs'. Disable return_logprobs for this model."
+)
 
 # What keeps a deploy's worker from verifying through the logits-edit pass, mapped to the
 # (embedding_bias and bad_words, occurrence penalties) rejection messages.
@@ -183,6 +209,46 @@ def penalty_unsupported_reason(spec_config) -> Optional[str]:
     ``enable_penalty`` on, or None when it can."""
     limit = _edit_pass_limit(spec_config)
     return None if limit is None else _EDIT_PASS_LIMIT_MSGS[limit][1]
+
+
+def returns_token_logprobs(spec_config) -> bool:
+    """Whether the verify step of this one-model deploy computes the log probabilities of the
+    tokens it accepts (``SpecMetadata.return_logprobs``).
+
+    The deploy must opt in (``return_logprobs``) and run the linear Eagle3 / MTP-Eagle worker
+    (``Eagle3OneModelWorker``), whose strict or rejection acceptance reads one target logits
+    row per verified position of a linear draft, the layout ``_edit_pass_limit`` admits.
+    """
+    if (
+        not getattr(spec_config, "return_logprobs", False)
+        or _edit_pass_limit(spec_config) is not None
+    ):
+        return False
+    spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
+    return spec_dec_mode is not None and (
+        spec_dec_mode.is_eagle3_one_model() or spec_dec_mode.is_mtp_eagle_one_model()
+    )
+
+
+def logprobs_unsupported_reason(spec_config) -> Optional[str]:
+    """Why this one-model deploy cannot return generation logprobs, or None when it can."""
+    if not getattr(spec_config, "return_logprobs", False):
+        return LOGPROBS_DISABLED_MSG
+    return None if returns_token_logprobs(spec_config) else LOGPROBS_MODE_MSG
+
+
+def logprobs_request_unsupported_reason(
+    num_logprobs: Optional[int], logprobs_mode: Optional[LogprobMode]
+) -> Optional[str]:
+    """Why a deploy that returns logprobs cannot serve a request's logprobs, or None.
+
+    The verify step computes the raw logprob of each accepted token only.
+    """
+    if num_logprobs:
+        return LOGPROBS_TOP_K_MSG
+    if logprobs_mode is not None and LogprobMode(logprobs_mode) != LogprobMode.RAW:
+        return LOGPROBS_PROCESSED_MSG
+    return None
 
 
 def one_model_sampling_rejection_reason(
@@ -271,6 +337,11 @@ class SampleStateTensorsSpec(SampleStateTensors):
     stores_ready: Optional[torch.cuda.Event] = None
     # The forward's outputs the stores are updated from (a decode-only step's, with stores_ready).
     rows: Optional[StepOutputRows] = None
+    # Where the deploy returns logprobs: the accepted tokens' log probabilities (float32) and
+    # zero-based ranks (int32), [requests, max accepted tokens], aligned with
+    # SampleStateSpec.requests like verify_lens.
+    new_tokens_logprobs: Optional[torch.Tensor] = None
+    new_tokens_logprob_ranks: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)
@@ -316,6 +387,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     # Set where the engine's steady MTP prepare reads a step's output rows: the store update then
     # runs on the D2H side stream.
     stores_on_side_stream = False
+    # Why this deploy cannot return generation logprobs, or None when its worker computes them.
+    _logprobs_unsupported: Optional[str] = LOGPROBS_DISABLED_MSG
 
     SampleState = SampleStateSpec
 
@@ -323,14 +396,14 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         """Reject sampling parameters the one-model speculative path cannot honor.
 
         The fused backend supports min_p; other one-model sampling backends do
-        not. This sampler also does not return context logits, generation logits,
-        or log probabilities. Raised during request admission, so only the
-        offending request fails rather than the whole executor step.
+        not. This sampler also does not return context logits or generation
+        logits, and returns log probabilities (the sampled token's raw one) only
+        where the deploy computes them. Raised during request admission, so only
+        the offending request fails rather than the whole executor step.
         """
         requested_outputs = (
             ("return_context_logits / prompt_logprobs", request.py_return_context_logits),
             ("return_generation_logits", request.py_return_generation_logits),
-            ("logprobs", request.py_return_log_probs),
         )
         unsupported_outputs = [name for name, requested in requested_outputs if requested]
         if unsupported_outputs:
@@ -339,6 +412,14 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 f"{', '.join(unsupported_outputs)}. Drop these options from "
                 "the request, or disable speculative decoding."
             )
+        if request.py_return_log_probs:
+            reason = getattr(self, "_logprobs_unsupported", LOGPROBS_DISABLED_MSG)
+            if reason is None:
+                reason = logprobs_request_unsupported_reason(
+                    request.py_num_logprobs, request.py_logprobs_mode
+                )
+            if reason is not None:
+                raise ValueError(reason)
 
         # A greedy request cannot carry a watermark, so it is served normally.
         reason = getattr(self, "_watermark_unsupported_reason", None)
@@ -494,6 +575,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         fused_sampling: bool = False,
         watermark_unsupported_reason: Optional[str] = None,
         logit_edits_unsupported: Optional[str] = LOGIT_EDITS_DISABLED_MSG,
+        logprobs_unsupported: Optional[str] = LOGPROBS_DISABLED_MSG,
     ):
         """
         Initialize the speculative sampler.
@@ -511,6 +593,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             logit_edits_unsupported: why this deploy cannot serve embedding_bias and
                 bad_words (None when it can). Such requests are rejected at admission;
                 the edits themselves are applied inside the worker.
+            logprobs_unsupported: why this deploy cannot return generation logprobs
+                (None when its worker computes them in the verify step, as the step's
+                ``new_tokens_logprobs`` output). Such requests are rejected at admission.
         """
         self._enable_penalty = enable_penalty
         self._penalty_unsupported_reason = penalty_unsupported_reason
@@ -518,6 +603,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         self._watermark_unsupported_reason = watermark_unsupported_reason
         self._fused_sampling = fused_sampling
         self._logit_edits_unsupported = logit_edits_unsupported
+        self._logprobs_unsupported = logprobs_unsupported
         self._async_worker_init(args.enable_async_worker)
         self.mapping = None
         self.max_seq_len = args.max_seq_len
@@ -593,14 +679,15 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         o_verify_lens: Optional[torch.Tensor],
         forward_stored_rows: bool,
         store_copies_done: Optional[torch.cuda.Event] = None,
+        o_logprobs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[SampleStateTensorsSpec, Optional[torch.cuda.Event]]:
         """Host copies of the step's stored outputs, and the side-stream event to await them by (or None).
 
         The per-slot store is copied on the D2H side stream, so the copies overlap the next step's input staging
         instead of preceding it on the main stream. That is sound while nothing rewrites the store before the next
         ``sample_async`` waits on ``_store_copies_done``, which holds when this sampler stored the rows itself.
-        ``verify_lens`` is a forward output buffer the next replay rewrites, so it is always copied on the main
-        stream.
+        ``verify_lens`` and the logprobs (``o_logprobs``: values and ranks) are forward output buffers the next
+        replay rewrites, so they are always copied on the main stream.
 
         When the forward stored the rows (a step fold), the next replay rewrites the store, so the copies stay on
         the main stream unless the fold awaits them: with ``d2h_side_stream_copies`` and the fold's
@@ -608,15 +695,22 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         on it before it writes the store.
         """
         verify_lens = self._copy_to_host(o_verify_lens) if o_verify_lens is not None else None
+        logprobs, ranks = (
+            (self._copy_to_host(o_logprobs[0]), self._copy_to_host(o_logprobs[1]))
+            if o_logprobs is not None
+            else (None, None)
+        )
         fold_awaits_copies = self.d2h_side_stream_copies and store_copies_done is not None
         if self._async_worker_active() or (forward_stored_rows and not fold_awaits_copies):
             host = self.store.views_of(self._copy_to_host(self.store.host_read))
             host.verify_lens = verify_lens
+            host.new_tokens_logprobs, host.new_tokens_logprob_ranks = logprobs, ranks
             return host, None
         with self._make_side_stream_copier() as copier:
             host_read = copier.stage_copy_to_host(self.store.host_read)
         host = self.store.views_of(host_read)
         host.verify_lens = verify_lens
+        host.new_tokens_logprobs, host.new_tokens_logprob_ranks = logprobs, ranks
         self._store_copies_done = copier.event
         if store_copies_done is not None and copier.event is not None:
             # The fold's forward waits on it before every store write, whoever stored this step's rows.
@@ -640,6 +734,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         - Accepted tokens
         - Stop criteria checks
         - Next iteration draft tokens
+        - The added tokens' logprobs, for the requests that asked for them
         """
         assert isinstance(state, SampleStateSpec)
 
@@ -673,6 +768,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         max_accepted_path_len = self.max_accepted_path_len
         max_seq_len = self.max_seq_len
         draft_lens = state.draft_lens
+        host_logprobs = state.host.new_tokens_logprobs
+        logprobs_list = logprob_ranks_list = None
         for req_idx, req in enumerate(state.requests):
             if req.state == LlmRequestState.GENERATION_COMPLETE:
                 continue
@@ -688,6 +785,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             end_id = req.py_end_id
             room = max_token_room(req, max_seq_len, beam_idx)
             stop_words = req.py_stop_words_list
+            i = -1
             for i in range(num_new_tokens):
                 new_token = new_tokens[i][seq_slot][beam_idx]
                 req.add_new_token(new_token, beam_idx)
@@ -700,6 +798,18 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 if stop_words and meet_stop_token_criteria(req, new_token, beam_idx):
                     req.finish_by(FinishReason.STOP_WORDS, beam_idx)
                     break
+            if host_logprobs is not None and req.py_return_log_probs:
+                if logprobs_list is None:
+                    logprobs_list = host_logprobs.tolist()
+                    logprob_ranks_list = state.host.new_tokens_logprob_ranks.tolist()
+                # The loop above stops after the token that finishes the request.
+                num_added = i + 1
+                self._append_logprobs(
+                    req,
+                    [new_tokens[j][seq_slot][beam_idx] for j in range(num_added)],
+                    logprobs_list[req_idx][:num_added],
+                    logprob_ranks_list[req_idx][:num_added],
+                )
             num_accepted = num_new_tokens - 1
             req.py_num_accepted_draft_tokens = num_accepted
             # Pair acceptance with the SAME step's draft count, snapshotted at sample_async time
@@ -712,6 +822,24 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_rewind_len = verified_len - num_accepted
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
+
+    @staticmethod
+    def _append_logprobs(
+        request: LlmRequest, tokens: list[int], logprobs: list[float], ranks: list[int]
+    ) -> None:
+        """Append the added tokens' logprobs to the request's result, in TorchSampler's format
+        for a request without top logprobs (``store_logprobs_list_to_request``)."""
+        if request.py_logprobs_simple_format:
+            request.py_result.append_log_probs([logprobs])
+        else:
+            request.py_result.append_log_probs(
+                [
+                    [
+                        {token: Logprob(logprob, rank + 1)}
+                        for token, logprob, rank in zip(tokens, logprobs, ranks)
+                    ]
+                ]
+            )
 
     def _scatter_to_stores(
         self, outputs: dict[str, torch.Tensor], num_skip: int, slots: list[int]
@@ -891,6 +1019,16 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 raise ValueError("verify_lens must contain one int32 token window per output row")
             o_verify_lens = o_verify_lens[num_skip : num_skip + num_sampling_requests]
 
+        o_logprobs = None
+        if self._logprobs_unsupported is None:
+            if "new_tokens_logprobs" not in outputs:
+                raise RuntimeError(LOGPROBS_NOT_RETURNED_MSG)
+            rows = slice(num_skip, num_skip + num_sampling_requests)
+            o_logprobs = (
+                outputs["new_tokens_logprobs"][rows],
+                outputs["new_tokens_logprob_ranks"][rows],
+            )
+
         runtime_draft_len = outputs["next_draft_tokens"].shape[1]
         slots = [r.py_seq_slot for r in sampling_requests]
         step_fold = self.spec_step_fold
@@ -953,7 +1091,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
         store_copies_done = getattr(step_fold, "store_copies_done", None) if step_fold else None
         host_tensors, side_stream_event = self._copy_outputs_to_host(
-            o_verify_lens, forward_stored_rows, store_copies_done
+            o_verify_lens, forward_stored_rows, store_copies_done, o_logprobs
         )
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)
 

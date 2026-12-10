@@ -38,7 +38,9 @@ from .sa_worker import SASpecMetadata, SAWorker
 from .save_hidden_state import (SaveHiddenStatesResourceManager,
                                 SaveHiddenStatesSpecMetadata)
 from .spec_sampler_base import (SpecSampler, logit_edits_unsupported_reason,
+                                logprobs_unsupported_reason,
                                 penalty_unsupported_reason,
+                                returns_token_logprobs,
                                 verifies_through_edit_pass)
 from .suffix_automaton import SuffixAutomatonManager
 
@@ -360,6 +362,8 @@ def get_spec_metadata(spec_config,
         metadata.enable_penalty = bool(
             getattr(spec_config, "enable_penalty", False)
             and verifies_through_edit_pass(spec_config))
+        # Likewise the logprobs: only the workers that compute them run the computation.
+        metadata.return_logprobs = returns_token_logprobs(spec_config)
         # advanced_sampling_mode has exactly that property, and getting it wrong fails
         # silently rather than loudly: SpecSampler.validate_request reads the mode off the
         # *config* to decide whether a min_p request is admitted, while the buffer fill
@@ -731,7 +735,8 @@ def get_spec_decoder(
             fused_sampling=fused_sampling,
             watermark_unsupported_reason=_watermark_unsupported_reason(
                 spec_config, sampler_args.watermark_config),
-            logit_edits_unsupported=logit_edits_unsupported_reason(spec_config))
+            logit_edits_unsupported=logit_edits_unsupported_reason(spec_config),
+            logprobs_unsupported=logprobs_unsupported_reason(spec_config))
     raise ValueError(
         f"Unsupported speculative decoding mode: {spec_config.spec_dec_mode}")
 
