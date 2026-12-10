@@ -1304,6 +1304,26 @@ def test_rejection_sampling_option_values(
 
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "decoding",
+    [
+        {"decoding_type": "MTP", "num_nextn_predict_layers": 1},
+        {"decoding_type": "Eagle3", "max_draft_len": 3, "speculative_model": "/path/to/eagle3"},
+    ],
+    ids=["MTP", "Eagle3"],
+)
+@pytest.mark.parametrize(("value", "valid"), [(True, True), (False, True), ("yes", False)])
+def test_speculative_return_logprobs_values(
+    schemas: dict[str, dict], filename: str, decoding: dict, value: bool | str, valid: bool
+) -> None:
+    config = {"speculative_config": {**decoding, "return_logprobs": value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"generation_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize(("value", "valid"), [(True, True), (False, True), ("yes", False)])
 def test_dspark_ancestral_draft_sampling_values(
     schemas: dict[str, dict], filename: str, value: bool | str, valid: bool

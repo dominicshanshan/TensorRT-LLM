@@ -850,6 +850,90 @@ def test_llama_eagle3(use_cuda_graph: bool, disable_overlap_scheduler: bool,
         assert actual == expected
 
 
+@pytest.mark.parametrize("use_cuda_graph,disable_overlap_scheduler", [
+    pytest.param(True, False, id="graph_overlap"),
+    pytest.param(False, True, id="eager"),
+])
+@pytest.mark.high_cuda_memory
+def test_llama_eagle3_logprobs(use_cuda_graph: bool,
+                               disable_overlap_scheduler: bool) -> None:
+    """With return_logprobs, every generated token carries the target's raw logprob,
+    whether it is an accepted draft, a rejection sample or a bonus token: the
+    non-speculative engine rescores the same sequences teacher-forced (prompt
+    logprobs) to the same values."""
+    if torch.cuda.get_device_properties(0).total_memory / 1e9 < 35:
+        pytest.skip("Not enough memory to load target + draft model")
+
+    models_path = llm_models_root()
+    target_model_dir = f"{models_path}/llama-3.1-model/Llama-3.1-8B-Instruct"
+    eagle_model = f"{models_path}/EAGLE3-LLaMA3.1-Instruct-8B"
+    common = dict(
+        model=target_model_dir,
+        max_batch_size=4,
+        max_seq_len=1024,
+        # The rescoring run needs logits for every prompt token, so no reused prefix.
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False,
+                                      max_tokens=8192),
+    )
+    spec_config = Eagle3DecodingConfig(max_draft_len=3,
+                                       speculative_model=eagle_model,
+                                       use_rejection_sampling=True,
+                                       return_logprobs=True)
+    prompts = [
+        "The capital of France is", "The future of AI is",
+        "Write a short poem about the sea.", "def fibonacci(n):"
+    ]
+    greedy = SamplingParams(max_tokens=48, temperature=0, logprobs=0)
+    sampled = SamplingParams(max_tokens=48,
+                             temperature=1.0,
+                             top_p=1.0,
+                             seed=7,
+                             logprobs=0,
+                             logprobs_simple_format=True)
+    with LLM(**common,
+             speculative_config=spec_config,
+             disable_overlap_scheduler=disable_overlap_scheduler,
+             cuda_graph_config=CudaGraphConfig(
+                 batch_sizes=[1, 2, 4]) if use_cuda_graph else None) as llm:
+        outputs = llm.generate(prompts, greedy) + llm.generate(prompts, sampled)
+    runs = []
+    for output in outputs:
+        completion = output.outputs[0]
+        logprobs = [
+            entry[token].logprob if isinstance(entry, dict) else entry
+            for token, entry in zip(
+                completion.token_ids, completion.logprobs, strict=True)
+        ]
+        runs.append((list(output.prompt_token_ids), list(completion.token_ids),
+                     logprobs))
+
+    rescore = SamplingParams(max_tokens=1,
+                             temperature=0,
+                             prompt_logprobs=0,
+                             prompt_logprobs_simple_format=True)
+    with LLM(**common) as llm_ref:
+        references = llm_ref.generate([p + g for p, g, _ in runs], rescore)
+    diffs = []
+    for (prompt, generated, logprobs), reference in zip(runs,
+                                                        references,
+                                                        strict=True):
+        assert generated
+        assert all(logprob <= 1e-4 for logprob in logprobs)
+        # Prompt logprob t scores sequence token t + 1.
+        teacher_forced = reference.outputs[0].prompt_logprobs[len(prompt) - 1:]
+        assert len(teacher_forced) == len(generated) + 1
+        diffs += [
+            abs(actual - expected)
+            for actual, expected in zip(logprobs, teacher_forced)
+        ]
+    diffs = torch.tensor(diffs)
+    print(f"logprob |spec - teacher-forced| over {diffs.numel()} tokens: "
+          f"mean {diffs.mean():.4f}, p99 {diffs.quantile(0.99):.4f}, "
+          f"max {diffs.max():.4f}")
+    assert diffs.mean() < 0.02
+    assert diffs.max() < 0.5
+
+
 def test_deepseek_mla_eagle3():
     use_cuda_graph = True
     attn_backend = "TRTLLM"

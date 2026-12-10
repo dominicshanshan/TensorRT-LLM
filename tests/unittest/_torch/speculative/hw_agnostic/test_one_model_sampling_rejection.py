@@ -30,6 +30,10 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     LOGIT_EDITS_MODE_MSG,
     LOGIT_EDITS_RELAXED_ACCEPTANCE_MSG,
     LOGIT_EDITS_TREE_MSG,
+    LOGPROBS_DISABLED_MSG,
+    LOGPROBS_MODE_MSG,
+    LOGPROBS_PROCESSED_MSG,
+    LOGPROBS_TOP_K_MSG,
     PENALTY_MODE_MSG,
     PENALTY_RELAXED_ACCEPTANCE_MSG,
     PENALTY_TREE_MSG,
@@ -40,13 +44,16 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     UNSUPPORTED_TOP_P_DECAY_MSG,
     SpecSampler,
     logit_edits_unsupported_reason,
+    logprobs_unsupported_reason,
     one_model_sampling_rejection_reason,
     penalty_unsupported_reason,
+    returns_token_logprobs,
     verifies_through_edit_pass,
 )
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi import LLM
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, NGramDecodingConfig, SADecodingConfig
+from tensorrt_llm.sampling_params import LogprobMode
 
 # (id, SamplingParams kwargs, expected message). Every entry is a value the
 # OpenAI frontend can send today.
@@ -316,8 +323,14 @@ def test_executor_side_check_rejects_a_post_processor_on_the_full_path():
     assert str(excinfo.value) == UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG
 
 
-def _mode(*, eagle3: bool = False, sa: bool = False) -> types.SimpleNamespace:
-    return types.SimpleNamespace(is_eagle3_one_model=lambda: eagle3, is_sa=lambda: sa)
+def _mode(
+    *, eagle3: bool = False, sa: bool = False, mtp_eagle: bool = False
+) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        is_eagle3_one_model=lambda: eagle3,
+        is_sa=lambda: sa,
+        is_mtp_eagle_one_model=lambda: mtp_eagle,
+    )
 
 
 def _spec_config(**overrides) -> types.SimpleNamespace:
@@ -527,3 +540,126 @@ def test_slot_tables_admit_edits_at_their_capacity():
     words = [list(range(logit_edits.MAX_BAD_WORD_LEN))] * logit_edits.MAX_BAD_WORDS
     assert logit_edits.rejection_reason(bias, words) is None
     assert logit_edits.rejection_reason(None, None) is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        (dict(), None),
+        (dict(spec_dec_mode=_mode(eagle3=True)), None),
+        # Eagle3 hands a tree of top-K 1 to its linear worker.
+        (
+            dict(spec_dec_mode=_mode(eagle3=True), use_dynamic_tree=True, dynamic_tree_max_topK=1),
+            None,
+        ),
+        (dict(return_logprobs=False), LOGPROBS_DISABLED_MSG),
+        # MTP picks its tree worker on the flag alone.
+        (dict(use_dynamic_tree=True, dynamic_tree_max_topK=1), LOGPROBS_MODE_MSG),
+        (
+            dict(spec_dec_mode=_mode(eagle3=True), use_dynamic_tree=True, dynamic_tree_max_topK=4),
+            LOGPROBS_MODE_MSG,
+        ),
+        (dict(use_relaxed_acceptance_for_thinking=True), LOGPROBS_MODE_MSG),
+        (dict(spec_dec_mode=_mode(sa=True)), LOGPROBS_MODE_MSG),
+        # Vanilla MTP, DraftTarget, PARD, DFlash, DSpark: workers that compute no logprobs.
+        (dict(spec_dec_mode=_mode()), LOGPROBS_MODE_MSG),
+    ],
+    ids=[
+        "mtp_eagle",
+        "eagle3",
+        "eagle3_top1_tree",
+        "disabled",
+        "mtp_top1_tree",
+        "eagle3_tree",
+        "relaxed_acceptance",
+        "sa",
+        "other_mode",
+    ],
+)
+def test_logprobs_unsupported_reason_names_the_deploy_limit(overrides, expected):
+    """Logprobs are served where the deploy opted in and its worker is the linear Eagle3 /
+    MTP-Eagle one, which computes them in the verify step; the metadata flag that runs that
+    computation follows the same predicate."""
+    config = dict(
+        return_logprobs=True,
+        use_dynamic_tree=False,
+        dynamic_tree_max_topK=None,
+        use_relaxed_acceptance_for_thinking=False,
+        spec_dec_mode=_mode(mtp_eagle=True),
+    )
+    spec_config = types.SimpleNamespace(**{**config, **overrides})
+    assert logprobs_unsupported_reason(spec_config) == expected
+    assert returns_token_logprobs(spec_config) is (expected is None)
+
+
+@pytest.mark.cpu_only
+def test_logprobs_support_of_real_configs():
+    assert logprobs_unsupported_reason(MTPDecodingConfig(max_draft_len=3)) == LOGPROBS_DISABLED_MSG
+    assert (
+        logprobs_unsupported_reason(MTPDecodingConfig(max_draft_len=3, return_logprobs=True))
+        is None
+    )
+    # A 3-layer checkpoint resolves the config to vanilla MTP, whose worker computes none.
+    vanilla = MTPDecodingConfig(max_draft_len=3, return_logprobs=True)
+    vanilla.num_nextn_predict_layers = 3
+    assert logprobs_unsupported_reason(vanilla) == LOGPROBS_MODE_MSG
+    sa = SADecodingConfig(max_draft_len=4, max_matching_ngram_size=-1, return_logprobs=True)
+    assert logprobs_unsupported_reason(sa) == LOGPROBS_MODE_MSG
+
+
+def _logprobs_request(num_logprobs=0, logprobs_mode=LogprobMode.RAW) -> types.SimpleNamespace:
+    request = _executor_request()
+    request.py_return_log_probs = True
+    request.py_num_logprobs = num_logprobs
+    request.py_logprobs_mode = logprobs_mode
+    return request
+
+
+@pytest.mark.cpu_only
+def test_executor_side_check_rejects_logprobs_unless_the_deploy_returns_them():
+    # A sampler that predates the deploy's answer keeps rejecting, as before the feature.
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(_logprobs_request())
+    assert str(excinfo.value) == LOGPROBS_DISABLED_MSG
+    sampler = SpecSampler.__new__(SpecSampler)
+    with pytest.raises(ValueError) as excinfo:
+        SpecSampler.validate_request(sampler, _logprobs_request())
+    assert str(excinfo.value) == LOGPROBS_DISABLED_MSG
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(_logprobs_request(), _logprobs_unsupported=LOGPROBS_MODE_MSG)
+    assert str(excinfo.value) == LOGPROBS_MODE_MSG
+
+    _validate_on_executor(_logprobs_request(), _logprobs_unsupported=None)
+    _validate_on_executor(_logprobs_request(num_logprobs=None), _logprobs_unsupported=None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "num_logprobs,logprobs_mode,expected",
+    [
+        (1, LogprobMode.RAW, LOGPROBS_TOP_K_MSG),
+        (5, LogprobMode.RAW, LOGPROBS_TOP_K_MSG),
+        (0, LogprobMode.PROCESSED, LOGPROBS_PROCESSED_MSG),
+        # The request's mode may arrive as the raw string.
+        (0, "processed", LOGPROBS_PROCESSED_MSG),
+    ],
+    ids=["top1", "top5", "processed", "processed_str"],
+)
+def test_executor_side_check_rejects_logprobs_the_verify_step_does_not_compute(
+    num_logprobs, logprobs_mode, expected
+):
+    with pytest.raises(ValueError) as excinfo:
+        _validate_on_executor(
+            _logprobs_request(num_logprobs, logprobs_mode), _logprobs_unsupported=None
+        )
+    assert str(excinfo.value) == expected
+
+
+@pytest.mark.cpu_only
+def test_prompt_logprobs_and_generation_logits_stay_rejected_where_logprobs_are_served():
+    for name in ("py_return_context_logits", "py_return_generation_logits"):
+        request = _logprobs_request()
+        setattr(request, name, True)
+        with pytest.raises(ValueError, match="output options are not supported"):
+            _validate_on_executor(request, _logprobs_unsupported=None)
