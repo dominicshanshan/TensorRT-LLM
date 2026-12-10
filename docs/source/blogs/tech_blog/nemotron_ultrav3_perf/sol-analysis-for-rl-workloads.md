@@ -53,22 +53,27 @@ Three modeling rules keep the baseline trustworthy:
 
 ---
 
-### Step 2: Project SOL Across Dynamic RL Concurrency
+### Step 2: Project SOL Across GPU Budgets, Topologies, and Dynamic RL Concurrency
 
-With a parameterized SOL model in hand, we sweep `Concurrency (1 → C_max) × Parallelism` (e.g., `DEP32`, `DEP16`, `TEP8`) while enforcing a hard **HBM capacity check** (`HBM − Weights − Reserve` vs. `KV Cache + recurrent/Mamba state`). Sweeping the full dynamic range exposes structural crossovers invisible at any single concurrency point—for instance, on 32-GPU decode:
+With a parameterized SOL model in hand, we sweep a three-dimensional space: **decode GPU budget $G$**, **parallelism topology** (e.g., `DEP32`, `DEP16`, `TEP8`), and **concurrency $C \in [1, C_{\max}]$**. At any GPU budget $G$, a topology of size $g_{\text{engine}}$ deploys $k = G / g_{\text{engine}}$ engines, splitting total load to $C / k$ requests per engine subject to a hard **HBM capacity check** (`HBM − Weights − Reserve` vs. `KV Cache + recurrent/Mamba state`).
 
-| Total Concurrency $C$ | `1×DEP32` | `2×DEP16` ($C/2$ per engine) | `4×TEP8` ($C/4$ per engine) |
-|---:|---:|---:|---:|
-| 1024 | **17.9 ms** | 21.8 ms | **OOM (KV overflow)** |
-| 512 | **15.1 ms** | 19.0 ms | 23.6 ms |
-| 256 | **13.6 ms** | 17.6 ms | 19.6 ms |
-| 128 | **12.9 ms** | 16.5 ms | 15.1 ms |
-| 64 | 12.4 ms | 14.6 ms | **10.3 ms** |
-| 32 | 11.4 ms | 12.5 ms | **6.6 ms** |
+Two physical laws govern how each topology behaves across this space:
 
-At high concurrency ($C \ge 128$), `DEP32` leads and is the only 32-GPU layout that fits a `1024`-request burst without KV overflow. At low concurrency ($C \le 100$), `TEP8` pulls far ahead because **DEP replicates dense weights on every GPU (locking in an ~8–11 ms HBM weight-read floor)**, whereas TEP shards dense weights so TPOT scales down with load. Note also that host-tier caching improves prefix reuse across turns, but **cannot raise the in-flight GPU concurrency ceiling**.
+1. **Per-engine KV/state capacity ceiling at peak bursts**: each topology has a hard per-engine concurrency limit before HBM overflows (in our workload, roughly `128/engine` for `TEP8`, `512/engine` for `DEP16`, and `1024/engine` for `DEP32`). A cluster of $k$ engines can therefore absorb $k \times C_{\text{mem\_max}}$ in-flight requests—meaning `TEP8` overflows a `1024`-request burst at `G = 32` (`4 × 128 = 512`), but eliminates overflow once scaled to `G = 64` (`8 × 128 = 1024`). Note that host-tier caching improves prefix reuse across turns, but **cannot raise the in-flight GPU concurrency ceiling**.
+2. **Low-concurrency weight-read floor**: `DEP` replicates dense weights on every GPU, locking decode TPOT to an ~8–11 ms HBM weight-read floor no matter how low $C / k$ drops. `TEP8` shards dense weights across 8 GPUs, so adding more `TEP8` engines lowers per-engine load $C / k$ and drives TPOT down nearly linearly (e.g., `23.6 ms` at `128/engine` → `10.3 ms` at `16/engine` → `6.6 ms` at `8/engine`).
 
-To collapse this concurrency surface into a single architectural comparison for a real RL workload, we project $\text{TPOT}_{\text{cfg}}(C / k)$ onto the empirical per-second trace $(C_i, w_i)$ using **two distinct weightings**—because they answer two different questions:
+Taking one cross-section at the minimal common GPU budget (`G = 32`, the least common multiple of `DEP32`, `DEP16`, and `TEP8`) makes this high-vs.-low concurrency crossover concrete:
+
+| Total Concurrency $C$ (`G = 32`) | `1×DEP32` ($C$ / engine) | `2×DEP16` ($C/2$ / engine) | `4×TEP8` ($C/4$ / engine) |
+| -------------------------------: | -----------------------: | -------------------------: | ------------------------: |
+| 1024                             | **17.9 ms**              | 21.8 ms                    | **OOM (KV overflow)**     |
+| 512                              | **15.1 ms**              | 19.0 ms                    | 23.6 ms                   |
+| 256                              | **13.6 ms**              | 17.6 ms                    | 19.6 ms                   |
+| 128                              | **12.9 ms**              | 16.5 ms                    | 15.1 ms                   |
+| 64                               | 12.4 ms                  | 14.6 ms                    | **10.3 ms**               |
+| 32                               | 11.4 ms                  | 12.5 ms                    | **6.6 ms**                |
+
+To determine which configuration wins at **each GPU budget $G$** under real dynamic RL load, we project $\text{TPOT}_{\text{cfg}}(C_i / k)$ onto the empirical per-second trace $(C_i, w_i)$ using **two distinct weightings**—because they optimize two different objectives:
 
 - **Work Share (token-weighted) → Average per-request / per-turn latency**
   $$
@@ -83,18 +88,21 @@ To collapse this concurrency surface into a single architectural comparison for 
 
   Every decode step advances wall-clock time once regardless of $C$, giving full weight to the low-concurrency tail that gates step completion.
 
-Projecting the same trace under both lenses shows why choosing the right objective matters (normalized to 32-GPU `2×DEP16 = 1.00`):
+Sweeping the decode GPU budget from `16` to `128` GPUs under both lenses shows how the winning configuration shifts with cluster scale (normalized to 32-GPU `2×DEP16 = 1.00`):
 
-| Decode GPUs | Work Share (Avg. Request Latency)         | Time Share (Rollout Wall Time)                                               |
-| ----------: | ----------------------------------------- | ---------------------------------------------------------------------------- |
-| 32          | `1×DEP32` **(0.79)** vs. `4×TEP8` (1.10)  | `4×TEP8` (0.80) vs. `1×DEP32` (0.86), but 61% overflow on overlapped batches |
-| 64          | `2×DEP32` **(0.74)** vs. `8×TEP8` (0.86)  | `8×TEP8` **(0.59)** vs. `2×DEP32` (0.80), zero overflow                      |
-| 96          | `3×DEP32` **(0.71)** vs. `12×TEP8` (0.72) | `12×TEP8` **(0.49)** vs. `3×DEP32` (0.77)                                    |
-| 128         | `16×TEP8` (0.62) vs. `4×DEP32` (0.70)     | `16×TEP8` **(0.43)** vs. `4×DEP32` (0.75)                                    |
+| Decode GPUs ($G$) | Candidate Configs              | Work Share (Avg. Request Latency)         | Time Share (Rollout Wall Time)                                               |
+| ----------------: | ------------------------------ | ----------------------------------------- | ---------------------------------------------------------------------------- |
+| 16                | `1×DEP16` vs. `2×TEP8`         | `1×DEP16` only feasible at peak bursts    | `1×DEP16` (1.12); `2×TEP8` (1.05) overflows 67%                              |
+| 32                | `1×DEP32` vs. `2×DEP16` / `4×TEP8` | `1×DEP32` **(0.79)** vs. `4×TEP8` (1.10)  | `4×TEP8` (0.80) vs. `1×DEP32` (0.86), but `4×TEP8` overflows 61% on overlap  |
+| 64                | `2×DEP32` vs. `8×TEP8`         | `2×DEP32` **(0.74)** vs. `8×TEP8` (0.86)  | `8×TEP8` **(0.59)** vs. `2×DEP32` (0.80), zero overflow                      |
+| 96                | `3×DEP32` vs. `12×TEP8`        | `3×DEP32` **(0.71)** vs. `12×TEP8` (0.72) | `12×TEP8` **(0.49)** vs. `3×DEP32` (0.77)                                    |
+| 128               | `4×DEP32` vs. `16×TEP8`        | `16×TEP8` **(0.62)** vs. `4×DEP32` (0.70) | `16×TEP8` **(0.43)** vs. `4×DEP32` (0.75)                                    |
 
-Finally, we apply two reality checks to the weighted projection:
+Scaling $G$ makes the structural trade-off unmistakable: **adding GPUs to `DEP` hits diminishing returns immediately** (`1×DEP32 → 4×DEP32` barely moves relative latency from `0.79 → 0.70` on Work Share and `0.86 → 0.75` on Time Share) because every engine stays pinned to its dense weight-read floor. By contrast, once `G ≥ 64` gives `TEP8` enough aggregate HBM to absorb `1024`-request bursts, scaling out `TEP8` steadily crushes the low-concurrency tail—flipping Time Share at 64 GPUs and overtaking both metrics by 128 GPUs.
 
-1. **Fixed-overhead sensitivity ($+\delta$):** re-evaluate the table with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
+Finally, we apply two reality checks to this multi-GPU projection:
+
+1. **Fixed-overhead sensitivity ($+\delta$):** re-evaluate each `(G, topology)` row with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
 2. **Critical-path straggler & Prefill capacity checks:** remember that Time Share still approximates the slowest trajectory (whose total time also includes non-GPU tool/sandbox latency and whose burst acceleration shifts when the tail begins), and size **Prefill separately**—where heavy multi-turn prefix reuse makes **prefix-cache conversation capacity** (where a shared DEP pool caches ~$3.5\times$ more conversations per GPU than `TEP8`) and scheduling/KV-transfer overhead far more decisive than compute SOL.
 
 ---
