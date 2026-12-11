@@ -2356,6 +2356,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "speculative_config.return_logprobs"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "speculative_config.sa_config.enable_global_pool"
     },
     {

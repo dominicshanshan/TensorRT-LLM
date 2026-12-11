@@ -137,6 +137,7 @@ l0_b200:
   - unittest/_torch/speculative/test_dspark_stage0_table.py
   - unittest/_torch/moe/test_dspark_draft_moe_tables.py
   - unittest/_torch/speculative/test_spec_sampling_param_cache.py
+  - unittest/_torch/speculative/test_spec_logprobs.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
   - unittest/_torch/speculative/test_verify_logits_dtype.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
