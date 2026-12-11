@@ -662,10 +662,10 @@ def _mtp(**overrides) -> MTPDecodingConfig:
     return MTPDecodingConfig(**fields)
 
 
-@pytest.mark.parametrize("draft_len", [1, 2, 3])
+@pytest.mark.parametrize("draft_len", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("mode", ["auto", "require"])
 def test_ultra_bf16_dep32_matches_with_mtp(draft_len, mode):
-    """dep32 drafts with the checkpoint's MTP module, a linear chain of 1 to 3 drafts."""
+    """dep32 drafts with the checkpoint's MTP module, a linear chain of 1 to 5 drafts."""
     config = _model_config(
         _ultra_bf16_config(**_ULTRA_MTP), spec_config=_mtp(max_draft_len=draft_len), **_DEP32
     )
@@ -692,12 +692,12 @@ def test_ultra_bf16_dep32_mtp_runs_on_each_role_moe_backend(backend):
             {},
             "mtp_hybrid_override_pattern='*M'",
         ),
-        (_ULTRA_MTP, dict(max_draft_len=4), "max_draft_len=4"),
+        (_ULTRA_MTP, dict(max_draft_len=6), "max_draft_len=6"),
         (_ULTRA_MTP, dict(use_mtp_vanilla=True), "use_mtp_vanilla=True"),
         (_ULTRA_MTP, dict(draft_len_schedule={1: 3, 16: 1}), "draft_len_schedule"),
         (_ULTRA_MTP, dict(moe_backend="CUTLASS"), "moe_backend"),
     ],
-    ids=["no_mtp_module", "other_pattern", "draft_len_4", "vanilla", "dynamic_len", "draft_moe"],
+    ids=["no_mtp_module", "other_pattern", "draft_len_6", "vanilla", "dynamic_len", "draft_moe"],
 )
 def test_ultra_bf16_dep32_refuses_drafts_it_does_not_implement(config_kwargs, spec_kwargs, missed):
     config = _model_config(

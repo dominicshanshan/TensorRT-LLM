@@ -109,7 +109,7 @@ def _trtllm_bf16_refits_in_place() -> bool:
 # update, whose step width is fixed at build, so the draft length cannot change at runtime.
 _BF16_MTP_LAYOUTS = frozenset({_BF16_DEP32})
 _MTP_PATTERN = "*E"
-_MTP_DRAFT_LENS = (1, 2, 3)
+_MTP_DRAFT_LENS = (1, 2, 3, 4, 5)
 #: Set to 0, the engine keeps the full intermediate SSM states for speculative decoding instead of
 #: the replay history, which the targets do not implement.
 MAMBA_REPLAY_ENV = "TRTLLM_USE_MAMBA_REPLAY"
@@ -165,7 +165,7 @@ _NVFP4_MOE_BACKENDS = frozenset({"AUTO", "TRTLLM"})
 
 def _mtp_refusal(spec_config: Any, cfg: Any, nvfp4: bool, layout: tuple) -> Optional[str]:
     """Why the targets cannot draft with `spec_config`, or None when the dep32 target can: one-model
-    MTP-Eagle over the checkpoint's single `*E` MTP module, a fixed linear chain of 1 to 3 drafts
+    MTP-Eagle over the checkpoint's single `*E` MTP module, a fixed linear chain of 1 to 5 drafts
     whose weights and experts come from the target checkpoint."""
     if nvfp4 or layout not in _BF16_MTP_LAYOUTS:
         return "only the BF16 dep32 target implements a draft path"

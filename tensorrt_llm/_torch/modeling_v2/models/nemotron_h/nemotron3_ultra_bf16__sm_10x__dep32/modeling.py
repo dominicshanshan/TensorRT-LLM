@@ -63,7 +63,7 @@ only parts that read the step's batch, run in `eager_on_graph` breaks that read 
 metadata at every replay, and every other op is row-wise over the bucket's rows. The engine
 pads every rank to the same bucket, so the MoE exchange's per-rank counts are fixed per bucket.
 
-One-model MTP-Eagle (`speculative_config` with decoding_type MTP, 1 to 3 drafts; see routing) runs
+One-model MTP-Eagle (`speculative_config` with decoding_type MTP, 1 to 5 drafts; see routing) runs
 the checkpoint's MTP module through the engine's MTP-Eagle worker, which verifies, accepts, commits
 the recurrent state and drafts after the stack's forward. The module (`MtpTarget`) is one `*E` step:
 the embedding and the stack's output fused by `eh_proj`, an attention sublayer whose KV the engine
