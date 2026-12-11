@@ -421,6 +421,13 @@
           "title": "Rejection Sample Method",
           "type": "string"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "spec_dec_variant": {
           "default": 1,
           "description": "Version of the algorithm within its decoding_type family (e.g. DFlash 1 vs. 2), for versions that share one decoding config. Resolved from the draft checkpoint where a family has versions. Do not set manually.",
@@ -1277,6 +1284,13 @@
           "title": "Rejection Sample Method",
           "type": "string"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "skip_ctx_buffer_budget_check": {
           "default": false,
           "description": "Skip the config-time check that the pooled-context K/V buffers fit in the memory left free after the KV-cache pool commits. The estimate is deliberately conservative; set this to proceed when you know the device has the headroom. The token-budget check is not affected.",
@@ -1691,6 +1705,13 @@
           "status": "prototype",
           "title": "Rejection Sample Method",
           "type": "string"
+        },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
         },
         "spec_dec_variant": {
           "default": 1,
@@ -4605,6 +4626,13 @@
           "title": "Rejection Sample Method",
           "type": "string"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "spec_dec_variant": {
           "default": 1,
           "description": "Version of the algorithm within its decoding_type family (e.g. DFlash 1 vs. 2), for versions that share one decoding config. Resolved from the draft checkpoint where a family has versions. Do not set manually.",
@@ -5246,6 +5274,13 @@
           "title": "Rejection Sample Method",
           "type": "string"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "sa_config": {
           "anyOf": [
             {
@@ -5574,6 +5609,13 @@
           "status": "prototype",
           "title": "Rejection Sample Method",
           "type": "string"
+        },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
         },
         "spec_dec_variant": {
           "default": 3,
@@ -7117,6 +7159,13 @@
           "title": "Relaxed Topk",
           "type": "integer"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "sa_config": {
           "anyOf": [
             {
@@ -8567,6 +8616,13 @@
           "title": "Rejection Sample Method",
           "type": "string"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "spec_dec_variant": {
           "default": 1,
           "description": "Version of the algorithm within its decoding_type family (e.g. DFlash 1 vs. 2), for versions that share one decoding config. Resolved from the draft checkpoint where a family has versions. Do not set manually.",
@@ -8872,6 +8928,13 @@
           "status": "prototype",
           "title": "Rejection Sample Method",
           "type": "string"
+        },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
         },
         "sa_config": {
           "anyOf": [
@@ -9931,6 +9994,13 @@
           "title": "Rejection Sample Method",
           "type": "string"
         },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
+        },
         "spec_dec_variant": {
           "default": 1,
           "description": "Version of the algorithm within its decoding_type family (e.g. DFlash 1 vs. 2), for versions that share one decoding config. Resolved from the draft checkpoint where a family has versions. Do not set manually.",
@@ -10229,6 +10299,13 @@
           "status": "prototype",
           "title": "Rejection Sample Method",
           "type": "string"
+        },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
         },
         "spec_dec_variant": {
           "default": 1,
@@ -10889,6 +10966,13 @@
         },
         "resource_manager": {
           "type": "null"
+        },
+        "return_logprobs": {
+          "default": false,
+          "description": "If true, one-model speculative decoding returns the log probability of each generated token (SamplingParams.logprobs=0 with the raw logprobs_mode): the verify step reads it off the target logits row of the token's position, for an accepted draft token and for the target's own token alike. Off by default because the verify step then computes it on every step (CUDA graphs capture a fixed computation) and selects the target tokens from the gathered logits rather than from vocabulary shards. While off, a request that asks for logprobs is rejected at admission. Served by the linear Eagle3 and MTP-Eagle one-model workers without relaxed acceptance; top logprobs (logprobs > 0) and the processed logprobs_mode are rejected at admission.",
+          "status": "prototype",
+          "title": "Return Logprobs",
+          "type": "boolean"
         },
         "spec_dec_variant": {
           "default": 1,

@@ -170,6 +170,7 @@ l0_b200:
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
   - unittest/_torch/speculative/test_spec_sampling_param_cache.py
+  - unittest/_torch/speculative/test_spec_logprobs.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
   - unittest/_torch/speculative/test_verify_logits_dtype.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
