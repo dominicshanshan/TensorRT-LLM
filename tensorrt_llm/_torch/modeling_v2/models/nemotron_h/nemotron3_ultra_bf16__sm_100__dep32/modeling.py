@@ -62,7 +62,7 @@ only parts that read the step's batch, run in `eager_on_graph` breaks that read 
 metadata at every replay, and every other op is row-wise over the bucket's rows. The engine
 pads every rank to the same bucket, so the MoE exchange's per-rank counts are fixed per bucket.
 
-One-model MTP-Eagle (`speculative_config` with decoding_type MTP, 1 to 3 drafts; see routing) runs
+One-model MTP-Eagle (`speculative_config` with decoding_type MTP, 1 to 5 drafts; see routing) runs
 the checkpoint's MTP module through the engine's MTP-Eagle worker, which verifies, accepts, commits
 the recurrent state and drafts after the stack's forward. The module (`MtpTarget`) is one `*E` step:
 the embedding and the stack's output fused by `eh_proj`, an attention sublayer whose KV the engine
@@ -84,23 +84,22 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
-    thop_attention,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import (
-    eager_on_graph,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import (
-    flashinfer_rmsnorm,
-)
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.gemm.flashinfer_direct_bf16_gemm import (  # noqa: E501
     flashinfer_direct_bf16_gemm,
 )
@@ -125,11 +124,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_update import (  # noqa: E501
     selective_state_update,
 )
-from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
-from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
     causal_conv1d_update as causal_conv1d_update_triton,

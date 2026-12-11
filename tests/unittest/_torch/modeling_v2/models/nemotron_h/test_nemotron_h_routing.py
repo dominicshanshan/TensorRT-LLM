@@ -15,8 +15,8 @@ import pytest
 import torch
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MoeConfig,
@@ -371,9 +371,7 @@ def test_ultra_bf16_dep16_refuses_engine_choices_it_never_ran(llm_kwargs, missed
 def test_ultra_bf16_dep16_block_reuse_is_opt_in(monkeypatch):
     """The disaggregated context tier reuses prefixes; dep16 admits block reuse only when asked
     for, since no gate has run it, and no other target admits it at all."""
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.routing import (
-        BF16_DEP16_BLOCK_REUSE_ENV,
-    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_h.routing import BF16_DEP16_BLOCK_REUSE_ENV
 
     # trtllm-llmapi-launch drops MV2_, SLURM_, UCX_ and OMPI_ variables before the ranks start.
     assert not BF16_DEP16_BLOCK_REUSE_ENV.startswith(("MV2_", "SLURM_", "UCX_", "OMPI_"))
@@ -524,10 +522,10 @@ def _mtp(**overrides) -> MTPDecodingConfig:
     return MTPDecodingConfig(**fields)
 
 
-@pytest.mark.parametrize("draft_len", [1, 2, 3])
+@pytest.mark.parametrize("draft_len", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("mode", ["auto", "require"])
 def test_ultra_bf16_dep32_matches_with_mtp(draft_len, mode):
-    """dep32 drafts with the checkpoint's MTP module, a linear chain of 1 to 3 drafts."""
+    """dep32 drafts with the checkpoint's MTP module, a linear chain of 1 to 5 drafts."""
     config = _model_config(
         _ultra_bf16_config(**_ULTRA_MTP), spec_config=_mtp(max_draft_len=draft_len), **_DEP32
     )
@@ -554,12 +552,12 @@ def test_ultra_bf16_dep32_mtp_runs_on_each_role_moe_backend(backend):
             {},
             "mtp_hybrid_override_pattern='*M'",
         ),
-        (_ULTRA_MTP, dict(max_draft_len=4), "max_draft_len=4"),
+        (_ULTRA_MTP, dict(max_draft_len=6), "max_draft_len=6"),
         (_ULTRA_MTP, dict(use_mtp_vanilla=True), "use_mtp_vanilla=True"),
         (_ULTRA_MTP, dict(draft_len_schedule={1: 3, 16: 1}), "draft_len_schedule"),
         (_ULTRA_MTP, dict(moe_backend="CUTLASS"), "moe_backend"),
     ],
-    ids=["no_mtp_module", "other_pattern", "draft_len_4", "vanilla", "dynamic_len", "draft_moe"],
+    ids=["no_mtp_module", "other_pattern", "draft_len_6", "vanilla", "dynamic_len", "draft_moe"],
 )
 def test_ultra_bf16_dep32_refuses_drafts_it_does_not_implement(config_kwargs, spec_kwargs, missed):
     config = _model_config(
