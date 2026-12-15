@@ -168,11 +168,11 @@ To validate how each piece of this workflow performs in practice, the table belo
 | **CTX history stripping** *(Prefill Tail / `p95`–`p99`)* | Tail-percentile tracking surfaced a burst-phase prefill intake queue (`p90 = 7.39 s`, `p99 = 17.4 s`) caused by the CTX HTTP process repeatedly parsing full multi-turn histories. | Enable `ctx_strip_message_history` | Burst CTX intake **`p90: 7.39 → 0.82 s`**, **`p99: 17.4 → 2.10 s`**; burst fixed overhead `2.45 → 1.71 s`; `>5 s` calls halved (`2.3% → 1.2%`) |
 | **Bounded-migration `slack2` routing** *(Burst DP Balance)* | Step 3 cross-rank analysis showed `1×DEP32` trailing balanced bench by ~3.5–4.5 ms/step due to sticky conversation affinity skewing active batch across 32 ranks (busiest-to-idlest spread = `11`). | Migrate returning turns only when home rank exceeds `ceil(mean) + 2` | Same-allocation Step 1 A/B: busiest-rank spread `11 → 6`, busy decode step `27.81 → 26.49 ms` (**−4.7%**), model call `p50: 4.96 → 4.74 s` (**−4%**) |
 
-Taken together, applying these SOL-guided fixes across `1P1D` rollout-only runs reduced Step 1 model call `p50 / p99` latency by **−26% / −23%** relative to the `2P2D` baseline (and **−26% / −13%** relative to unoptimized `1P1D Modeling V2`, bringing Step 1 data-ready time down **−20%** from `1,177 s` to `937 s`):
+Taken together, applying these SOL-guided fixes across `1P1D` (`1×DEP32` Prefill + `1×DEP32` Decode) rollout-only runs reduced Step 1 model call `p50 / p99` latency by **−26% / −23%** relative to the `2P2D` baseline (`2×DEP16` Prefill + `2×DEP16` Decode) and by **−26% / −13%** relative to unoptimized `1P1D Modeling V2` (bringing Step 1 data-ready time down **−20%** from `1,177 s` to `937 s`; all configurations use 64 rollout GPUs):
 
-| Config | Step 1 Model Call p50 / p99 (s) |
+| Config (64 rollout GPUs) | Step 1 Model Call p50 / p99 (s) |
 | --- | ---: |
-| 2P2D baseline | `6.60 / 42.4` |
-| 1P1D Modeling V2 (before optimization) | `6.62 / 37.4` |
-| 1P1D Modeling V1 + optimizations | `4.94 / 32.4` |
-| 1P1D Modeling V2 + optimizations | **`4.87 / 32.6`** |
+| 2P2D baseline (`2×DEP16` P + `2×DEP16` D) | `6.60 / 42.4` |
+| 1P1D Modeling V2, before optimization (`1×DEP32` P + `1×DEP32` D) | `6.62 / 37.4` |
+| 1P1D Modeling V1 + optimizations (`1×DEP32` P + `1×DEP32` D) | `4.94 / 32.4` |
+| 1P1D Modeling V2 + optimizations (`1×DEP32` P + `1×DEP32` D) | **`4.87 / 32.6`** |
