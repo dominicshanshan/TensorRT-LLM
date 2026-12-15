@@ -11,13 +11,12 @@ In standard online serving, SOL analysis is typically performed at a fixed targe
 Consider our target multi-turn SWE-bench GRPO workload (with disaggregated prefill/decode serving on the rollout side):
 
 - **Global batch size (**`GBS = 512`**)**: each training step consumes `32 prompts × 16 generations/prompt = 512` completed trajectories.
-- **Asynchronous rollout with** `age = 1` **(**`max_staleness_versions = 1`**)**: generation is gated to stay at most one batch ahead of training (`max_inflight_prompts = 64`), setting an upper bound on in-flight trajectories of:
-
-  $$
-  C_{\max} = (\text{age} + 1) \times \text{GBS} = 2 \times 512 = 1024\text{ trajectories}
-  $$
-
+- **Asynchronous rollout with** `age = 1` **(**`max_staleness_versions = 1`**)**: generation is gated to stay at most one batch ahead of training (`max_inflight_prompts = 64`), capping the in-flight trajectory pool at `C_max = (age + 1) × GBS = 1,024` trajectories.
 - **Serial multi-turn execution**: each trajectory executes dozens—and up to over a hundred—sequential turns of `Prefill → Decode → Tool/Sandbox Execution → Next Turn`, with context length growing across turns to tens of thousands of tokens.
+
+$$
+C_{\max} = (\text{age} + 1) \times \text{GBS} = 2 \times 512 = 1024\text{ trajectories}
+$$
 
 This `GBS = 512, age = 1` setup has two immediate consequences for performance analysis. First, maximum concurrency is not an arbitrary serving knob—raising `C_max` requires increasing either `GBS` or `age` (making training more off-policy). Second, **active engine concurrency is never constant**: it surges toward `1024` during startup or batch overlap, peaks around `500–700` in steady state (as agents spend part of each turn in tool sandboxes and the dispatch gate only releases the next 32 prompt groups after a training step completes), and then decays into a long tail of `1–5` active requests per rank while waiting on the slowest straggler trajectories.
 
@@ -77,21 +76,21 @@ Taking one cross-section at the minimal common GPU budget (`G = 32`, the least c
 
 To determine which configuration wins at **each GPU budget** ($G$) under real dynamic RL load, we project `TPOT_cfg(C_i / k)` onto the empirical per-second trace `(C_i, w_i)` using **two distinct weightings**—because they optimize two different objectives:
 
-- **Work Share (token-weighted) → Average per-request / per-turn latency**
+**Work Share (token-weighted) → Average per-request / per-turn latency**
 
-  $$
-  \bar{L} = \frac{1}{N}\sum_{r=1}^{N}\sum_{t \in r}\text{TPOT}(C_t) \propto \frac{\sum_i w_i \cdot \text{TPOT}(C_i / k)}{\sum_i w_i}
-  $$
+$$
+\bar{L} = \frac{1}{N}\sum_{r=1}^{N}\sum_{t \in r}\text{TPOT}(C_{t}) \propto \frac{\sum_{i} w_{i} \cdot \text{TPOT}(C_{i} / k)}{\sum_{i} w_{i}}
+$$
 
-  A step at $C=512$ advances 512 requests at once, carrying $64\times$ the weight of a step at $C=8$.
+A step at $C=512$ advances 512 requests at once, carrying $64\times$ the weight of a step at $C=8$.
 
-- **Time Share (step / wall-clock weighted) → Approximate rollout step wall time**
+**Time Share (step / wall-clock weighted) → Approximate rollout step wall time**
 
-  $$
-  T_{\text{wall}} \propto \sum_i \frac{w_i}{C_i} \cdot \text{TPOT}(C_i / k)
-  $$
+$$
+T_{\text{wall}} \propto \sum_{i} \frac{w_{i}}{C_{i}} \cdot \text{TPOT}(C_{i} / k)
+$$
 
-  Every decode step advances wall-clock time once regardless of $C$, giving full weight to the low-concurrency tail that gates step completion.
+Every decode step advances wall-clock time once regardless of $C$, giving full weight to the low-concurrency tail that gates step completion.
 
 Sweeping the decode GPU budget from `16` to `128` GPUs under both lenses shows how the winning configuration shifts with cluster scale (normalized to 32-GPU `2×DEP16 = 1.00`):
 
