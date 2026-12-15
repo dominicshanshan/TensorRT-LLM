@@ -262,4 +262,43 @@ Next, zooming into each engine's busiest power-of-two bins at fine bucket resolu
 </div>
 <p align="center"><em>Figure 5: Busiest concurrency bins on one decode engine (`DEP16`). Half (`50%`) of all steady-state decode work falls inside **`170–222` calls in flight** straddling the boundary between `C = 128` and `C = 256`.</em></p>
 
+From these fine-grained distributions, we sample the concurrency sweep points directly from the buckets where real rollout work concentrates:
+
+- **Context-only (`ctx-only`) concurrency sweep points (from Figure 4):**
+  `12, 14, 16, 18, 20, 22, 26, 30, 34, 38, 42, 46, 64, 68, 72, 76, 80, 84, 88`
+- **Generation-only (`gen-only`) concurrency sweep points per decode engine (from Figure 5):**
+  `118, 126, 138, 148, 151, 170, 174, 178, 182, 186, 190, 194, 198, 202, 204, 208, 212, 216, 220, 360, 396, 430`
+
+### Determining Target Input and Output Sequence Lengths
+
+Once the concurrency grid is fixed, we also need representative `input_length` (`ISL`) and `output_length` (`OSL`) targets for the standalone `ctx-only` and `gen-only` sweeps. Although total multi-turn conversation history grows past `40k` tokens, prefix caching dramatically changes the effective per-turn compute and KV-transfer lengths:
+
+| Step | CTX Requests | Prompt Length (Mean) | Compute Length (`p50`) | Compute Length (Mean) | KV Cache Transferred | Cached on CTX | CTX Cache Ratio | Cached on GEN | GEN Cache Ratio | OSL (`p50`) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1** | `34,619` | `48,014` | **`655`** | `1,001` | `6,431` | `47,028` | **`97.90%`** | `41,582` | `86.60%` | `162` |
+| **2** | `41,523` | `44,507` | **`518`** | `860` | `5,490` | `43,663` | **`98.10%`** | `39,016` | `87.70%` | `109` |
+| **3** | `41,275` | `40,907` | **`525`** | `796` | `2,281` | `40,126` | **`98.10%`** | `38,626` | `94.40%` | `108` |
+| **4** | `38,468` | `40,044` | **`524`** | `829` | `2,326` | `39,229` | **`98.00%`** | `37,717` | `94.20%` | `110` |
+| **5** | `34,065` | `39,350` | **`544`** | `868` | `2,219` | `38,498` | **`97.80%`** | `37,132` | `94.40%` | `113` |
+| **Average** | — | — | **`553`** | — | — | `41,709` | **`~98.0%`** | `38,815` | — | **`120`** |
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_computed_ctx_tokens.jpg" alt="Distribution of computed prompt tokens per context request across 189,950 requests in Steps 1-5, with mean 867 and p50 548 tokens." width="860">
+</figure>
+</div>
+<p align="center"><em>Figure 6: Distribution of uncached prompt tokens actually computed per context request (`ctx_computed_tokens`, `n = 189,950`).</em></p>
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_transferred_kv_tokens.jpg" alt="Distribution of transferred attention KV tokens per request across 189,950 requests in Steps 1-5, showing 91.2% cumulative probability at or below 8k tokens." width="860">
+</figure>
+</div>
+<p align="center"><em>Figure 7: Distribution of attention KV tokens transferred from prefill to decode per request (`prompt_tokens − cached_on_GEN`, `n = 189,950`), where `91.2%` of requests transfer `≤ 8k` tokens.</em></p>
+
+Two workload targets follow directly from these measurements:
+
+- **Effective uncached `new ISL = 553` and `OSL = 120`:** After Turn 1's initial prompt is cached, prefix-cache hit rates stay around **`98%`** on the prefill engine (`41,709` cached tokens on average) and **`87%–94%`** on the decode engine (`38,815` cached tokens on average)—a hallmark of multi-turn agentic RL workloads. As a result, the new input tokens that prefill actually needs to compute average **`553` tokens** across steps (`p50 = 548` pooled across all `189,950` requests in Figure 6, with `93.9%` under `2k`), while the generated output length per turn averages **`120` tokens**.
+- **Per-request KV transfer stays mostly under `8k` tokens (`91%` cumulative probability):** Because conversation-affinity routing keeps most prior turns resident in the target decode engine's KV cache, Figure 7 shows that **`91.2%`** of all `189,950` requests transfer **`≤ 8k` attention KV tokens** over NIXL (`p50 = 985` tokens).
+
 [^tps-vars]: In the `Output TPS/GPU` formula, `N_ctx` and `N_gen` are the numbers of Context (prefill) and Generation (decode) server instances deployed (e.g., `N_ctx = 1, N_gen = 2` in `1P2D`); `T_gen = C / ITL` is the output token throughput (`tokens/s`) of **one** Generation server instance from the `gen-only` sweep (so `N_gen · T_gen` is total system output `tokens/s`); and `g_ctx` and `g_gen` are the GPUs per Context and Generation server instance (`TP × PP` or `DEP` world size, e.g., `g_ctx = 32` for `DEP32` and `g_gen = 16` for `DEP16`, giving `N_ctx · g_ctx + N_gen · g_gen = 64` total GPUs). Dividing numerator and denominator by `N_gen` cancels the instance count and substitutes `N_ctx / N_gen = R_gen / R_ctx`.
