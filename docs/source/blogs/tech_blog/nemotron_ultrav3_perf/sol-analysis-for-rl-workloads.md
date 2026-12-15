@@ -84,25 +84,36 @@ $$
 
 A step at $C=512$ advances 512 requests at once, carrying $64\times$ the weight of a step at $C=8$.
 
-**Time Share (step / wall-clock weighted) → Approximate rollout step wall time**
+**Time Share (active-second weighted) → Tracks rollout step wall time**
 
 $$
-T_{\text{wall}} \propto \sum_{i} \frac{w_{i}}{C_{i}} \cdot \text{TPOT}(C_{i} / k)
+\bar{T}_{\text{time}} = \frac{1}{S}\sum_{i=1}^{S} \text{TPOT}(C_{i} / k)
 $$
 
-Every decode step advances wall-clock time once regardless of $C$, giving full weight to the low-concurrency tail that gates step completion.
+Every active second carries weight 1 regardless of $C$, giving full weight to the low-concurrency tail where each step advances wall-clock time just as much as a high-concurrency step.
 
-Sweeping the decode GPU budget from `16` to `128` GPUs under both lenses shows how the winning configuration shifts with cluster scale (normalized to 32-GPU `2×DEP16 = 1.00`):
+Sweeping the decode GPU budget from `16` to `128` GPUs—with each decode layout on its own row and total decode GPUs in the first column—shows how the winning configuration shifts across both Steady (steps 3–5, single batch in flight) and Burst (steps 1–2, two overlapping batches peaking near `1,000` requests) regimes (values are mean SOL TPOT in `ms` with relative ratio vs. 32-GPU `2×DEP16 = 1.00` in parentheses; `-` indicates HBM OOM where per-engine concurrency exceeds the memory-check limit):
 
-| Decode GPUs ($G$) | Candidate Configs              | Work Share (Avg. Request Latency)         | Time Share (Rollout Wall Time)                                               |
-| ----------------: | ------------------------------ | ----------------------------------------- | ---------------------------------------------------------------------------- |
-| 16                | `1×DEP16` vs. `2×TEP8`         | `1×DEP16` only feasible at peak bursts    | `1×DEP16` (1.12); `2×TEP8` (1.05) overflows 67%                              |
-| 32                | `1×DEP32` vs. `2×DEP16` / `4×TEP8` | `1×DEP32` **(0.79)** vs. `4×TEP8` (1.10)  | `4×TEP8` (0.80) vs. `1×DEP32` (0.86), but `4×TEP8` overflows 61% on overlap  |
-| 64                | `2×DEP32` vs. `8×TEP8`         | `2×DEP32` **(0.74)** vs. `8×TEP8` (0.86)  | `8×TEP8` **(0.59)** vs. `2×DEP32` (0.80), zero overflow                      |
-| 96                | `3×DEP32` vs. `12×TEP8`        | `3×DEP32` **(0.71)** vs. `12×TEP8` (0.72) | `12×TEP8` **(0.49)** vs. `3×DEP32` (0.77)                                    |
-| 128               | `4×DEP32` vs. `16×TEP8`        | `16×TEP8` **(0.62)** vs. `4×DEP32` (0.70) | `16×TEP8` **(0.43)** vs. `4×DEP32` (0.75)                                    |
+| Decode GPUs | Decode Layout | Work Share Steady (ms / rel) | Work Share Burst (ms / rel) | Time Share Steady (ms / rel) | Time Share Burst (ms / rel) |
+| ----------: | ------------- | ---------------------------: | --------------------------: | ---------------------------: | --------------------------: |
+| 16          | `2×TEP8`      | `-`                          | `-`                         | `-`                          | `-`                         |
+| 16          | `1×DEP16`     | 19.4 (1.11)                  | `-`                         | 16.2 (1.12)                  | `-`                         |
+| 32          | `4×TEP8`      | 19.1 (1.10)                  | `-`                         | **12.2 (0.84)**              | `-`                         |
+| 32          | `2×DEP16`     | 17.5 (1.00)                  | 19.3 (1.00)                 | 14.5 (1.00)                  | 17.4 (1.00)                 |
+| 32          | `1×DEP32`     | **13.8 (0.79)**              | **15.4 (0.80)**             | **12.2 (0.84)**              | **14.1 (0.81)**             |
+| 48          | `6×TEP8`      | 16.8 (0.96)                  | `-`                         | **10.4 (0.72)**              | `-`                         |
+| 48          | `3×DEP16`     | **16.6 (0.95)**              | **18.0 (0.94)**             | 13.6 (0.94)                  | **16.3 (0.94)**             |
+| 64          | `8×TEP8`      | 15.0 (0.86)                  | 18.8 (0.97)                 | **9.1 (0.63)**               | 14.2 (0.81)                 |
+| 64          | `4×DEP16`     | 16.1 (0.92)                  | 17.4 (0.90)                 | 13.1 (0.91)                  | 15.6 (0.90)                 |
+| 64          | `2×DEP32`     | **12.8 (0.74)**              | **13.8 (0.71)**             | 11.3 (0.78)                  | **12.8 (0.74)**             |
+| 96          | `12×TEP8`     | 12.6 (0.72)                  | 16.4 (0.85)                 | **7.6 (0.52)**               | **12.0 (0.69)**             |
+| 96          | `6×DEP16`     | 15.2 (0.87)                  | 16.5 (0.86)                 | 12.3 (0.85)                  | 14.7 (0.84)                 |
+| 96          | `3×DEP32`     | **12.4 (0.71)**              | **13.1 (0.68)**             | 10.9 (0.76)                  | 12.3 (0.70)                 |
+| 128         | `16×TEP8`     | **10.9 (0.62)**              | 14.6 (0.76)                 | **6.5 (0.45)**               | **10.5 (0.60)**             |
+| 128         | `8×DEP16`     | 14.5 (0.83)                  | 15.9 (0.83)                 | 11.8 (0.82)                  | 14.0 (0.80)                 |
+| 128         | `4×DEP32`     | 12.1 (0.70)                  | **12.8 (0.66)**             | 10.7 (0.74)                  | 11.9 (0.68)                 |
 
-Scaling $G$ makes the structural trade-off unmistakable: **adding GPUs to `DEP` hits diminishing returns immediately** (`1×DEP32 → 4×DEP32` barely moves relative latency from `0.79 → 0.70` on Work Share and `0.86 → 0.75` on Time Share) because every engine stays pinned to its dense weight-read floor. By contrast, once `G ≥ 64` gives `TEP8` enough aggregate HBM to absorb `1024`-request bursts, scaling out `TEP8` steadily crushes the low-concurrency tail—flipping Time Share at 64 GPUs and overtaking both metrics by 128 GPUs.
+Scaling $G$ makes the structural trade-off unmistakable: **adding GPUs to `DEP` hits diminishing returns immediately** (`1×DEP32 → 4×DEP32` moves Steady Work Share only from `13.8 → 12.1 ms` [`0.79 → 0.70`] and Steady Time Share from `12.2 → 10.7 ms` [`0.84 → 0.74`]) because every engine stays pinned to its dense weight-read floor. By contrast, once `G ≥ 64` gives `TEP8` enough aggregate HBM to absorb `1024`-request bursts without OOM, scaling out `TEP8` steadily crushes the low-concurrency tail—flipping Steady Time Share at 64 GPUs (`9.1` vs. `11.3 ms`, `0.63` vs. `0.78`), overtaking Burst Time Share by 96 GPUs, and beating `DEP32` on both Steady Work Share and Time Share by 128 GPUs.
 
 **What about scaling parallelism *vertically* instead of adding replicas (e.g., `1×DEP64` at 64 GPUs)?** Within a single 72-GPU GB200 NVL72 NVLink domain, `1×DEP64` is indeed feasible (splitting 512 routed experts down to 8 per GPU) and cuts routed-expert HBM traffic in half during high-concurrency bursts while increasing per-GPU KV headroom. However, it still cannot break the **same ~8–11 ms dense-weight floor** (Mamba2, attention, and shared-expert weights remain replicated on every GPU), leaves over half the ranks idle whenever tail concurrency drops below 64, and widens All-to-All synchronization and DP-imbalance exposure across 64 ranks. Beyond 72 GPUs (`G = 96` or `128`), scaling EP vertically would cross NVL72 domain boundaries onto InfiniBand, forcing horizontal replication anyway. Conversely, scaling TP vertically beyond `TEP8` (e.g., `TEP16`) further lowers the dense-weight floor at the cost of larger per-layer TP collectives and diminishing KV-capacity benefit once TP exceeds the model's KV-head count (only 2 KV heads here, already replicated on every rank).
 
