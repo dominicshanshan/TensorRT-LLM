@@ -12,12 +12,14 @@ Consider our target multi-turn SWE-bench GRPO workload (with disaggregated prefi
 
 - **Global batch size (**`GBS = 512`**)**: each training step consumes `32 prompts × 16 generations/prompt = 512` completed trajectories.
 - **Asynchronous rollout with** `age = 1` **(**`max_staleness_versions = 1`**)**: generation is gated to stay at most one batch ahead of training (`max_inflight_prompts = 64`), setting an upper bound on in-flight trajectories of:
+
   $$
   C_{\max} = (\text{age} + 1) \times \text{GBS} = 2 \times 512 = 1024\text{ trajectories}
   $$
+
 - **Serial multi-turn execution**: each trajectory executes dozens—and up to over a hundred—sequential turns of `Prefill → Decode → Tool/Sandbox Execution → Next Turn`, with context length growing across turns to tens of thousands of tokens.
 
-This `GBS = 512, age = 1` setup has two immediate consequences for performance analysis. First, maximum concurrency is not an arbitrary serving knob—raising $C_{\max}$ requires increasing either `GBS` or `age` (making training more off-policy). Second, **active engine concurrency is never constant**: it surges toward `1024` during startup or batch overlap, peaks around `500–700` in steady state (as agents spend part of each turn in tool sandboxes and the dispatch gate only releases the next 32 prompt groups after a training step completes), and then decays into a long tail of `1–5` active requests per rank while waiting on the slowest straggler trajectories.
+This `GBS = 512, age = 1` setup has two immediate consequences for performance analysis. First, maximum concurrency is not an arbitrary serving knob—raising `C_max` requires increasing either `GBS` or `age` (making training more off-policy). Second, **active engine concurrency is never constant**: it surges toward `1024` during startup or batch overlap, peaks around `500–700` in steady state (as agents spend part of each turn in tool sandboxes and the dispatch gate only releases the next 32 prompt groups after a training step completes), and then decays into a long tail of `1–5` active requests per rank while waiting on the slowest straggler trajectories.
 
 Empirical decode concurrency traces illustrate how skewed this dynamic regime is:
 
@@ -43,7 +45,7 @@ $$
 \text{SOL}_{\text{kernel}} = \max\!\left(\frac{\text{FLOPs}}{P_{\text{compute}}},\; \frac{\text{Bytes}_{\text{HBM}}}{B_{\text{HBM}}},\; \frac{\text{Bytes}_{\text{NVLink}}}{B_{\text{NVLink}}}\right) \times \text{calls/step}
 $$
 
-(When dissecting micro-op ceilings at very small batches, this can be refined with measured launch latency $\alpha_{\text{launch}}$ and an SM-occupancy factor $u_c = \min(1, P/\text{SMs})$ on the compute term.)
+(When dissecting micro-op ceilings at very small batches, this can be refined with a measured launch latency `alpha_launch` and an SM-occupancy factor `u_c = min(1, P / SMs)` on the compute term.)
 
 Three modeling rules keep the baseline trustworthy:
 
@@ -55,11 +57,11 @@ Three modeling rules keep the baseline trustworthy:
 
 ### Step 2: Project SOL Across GPU Budgets, Topologies, and Dynamic RL Concurrency
 
-With a parameterized SOL model in hand, we sweep a three-dimensional space: **decode GPU budget $G$**, **parallelism topology** (e.g., `DEP32`, `DEP16`, `TEP8`), and **concurrency $C \in [1, C_{\max}]$**. At any GPU budget $G$, a topology of size $g_{\text{engine}}$ deploys $k = G / g_{\text{engine}}$ engines, splitting total load to $C / k$ requests per engine subject to a hard **HBM capacity check** (`HBM − Weights − Reserve` vs. `KV Cache + recurrent/Mamba state`).
+With a parameterized SOL model in hand, we sweep a three-dimensional space: **decode GPU budget** ($G$), **parallelism topology** (e.g., `DEP32`, `DEP16`, `TEP8`), and **concurrency** (`C` from `1` to `C_max`). At any GPU budget $G$, a topology of size `g_engine` deploys `k = G / g_engine` engines, splitting total load to $C / k$ requests per engine subject to a hard **HBM capacity check** (`HBM − Weights − Reserve` vs. `KV Cache + recurrent/Mamba state`).
 
-Two physical laws govern how each topology behaves across this space:
+Two hardware constraints determine how each topology scales across GPU counts and concurrency:
 
-1. **Per-engine KV/state capacity ceiling at peak bursts**: each topology has a hard per-engine concurrency limit before HBM overflows (in our workload, roughly `128/engine` for `TEP8`, `512/engine` for `DEP16`, and `1024/engine` for `DEP32`). A cluster of $k$ engines can therefore absorb $k \times C_{\text{mem\_max}}$ in-flight requests—meaning `TEP8` overflows a `1024`-request burst at `G = 32` (`4 × 128 = 512`), but eliminates overflow once scaled to `G = 64` (`8 × 128 = 1024`). Note that host-tier caching improves prefix reuse across turns, but **cannot raise the in-flight GPU concurrency ceiling**.
+1. **Per-engine KV/state capacity ceiling at peak bursts**: each topology has a hard per-engine concurrency limit before HBM overflows (in our workload, roughly `128/engine` for `TEP8`, `512/engine` for `DEP16`, and `1024/engine` for `DEP32`). A cluster of $k$ engines can therefore absorb `k × C_mem_max` in-flight requests—meaning `TEP8` overflows a `1024`-request burst at `G = 32` (`4 × 128 = 512`), but eliminates overflow once scaled to `G = 64` (`8 × 128 = 1024`). Note that host-tier caching improves prefix reuse across turns, but **cannot raise the in-flight GPU concurrency ceiling**.
 2. **Low-concurrency weight-read floor**: `DEP` replicates dense weights on every GPU, locking decode TPOT to an ~8–11 ms HBM weight-read floor no matter how low $C / k$ drops. `TEP8` shards dense weights across 8 GPUs, so adding more `TEP8` engines lowers per-engine load $C / k$ and drives TPOT down nearly linearly (e.g., `23.6 ms` at `128/engine` → `10.3 ms` at `16/engine` → `6.6 ms` at `8/engine`).
 
 Taking one cross-section at the minimal common GPU budget (`G = 32`, the least common multiple of `DEP32`, `DEP16`, and `TEP8`) makes this high-vs.-low concurrency crossover concrete:
@@ -73,15 +75,18 @@ Taking one cross-section at the minimal common GPU budget (`G = 32`, the least c
 | 64                               | 12.4 ms                  | 14.6 ms                    | **10.3 ms**               |
 | 32                               | 11.4 ms                  | 12.5 ms                    | **6.6 ms**                |
 
-To determine which configuration wins at **each GPU budget $G$** under real dynamic RL load, we project $\text{TPOT}_{\text{cfg}}(C_i / k)$ onto the empirical per-second trace $(C_i, w_i)$ using **two distinct weightings**—because they optimize two different objectives:
+To determine which configuration wins at **each GPU budget** ($G$) under real dynamic RL load, we project `TPOT_cfg(C_i / k)` onto the empirical per-second trace `(C_i, w_i)` using **two distinct weightings**—because they optimize two different objectives:
 
 - **Work Share (token-weighted) → Average per-request / per-turn latency**
+
   $$
   \bar{L} = \frac{1}{N}\sum_{r=1}^{N}\sum_{t \in r}\text{TPOT}(C_t) \propto \frac{\sum_i w_i \cdot \text{TPOT}(C_i / k)}{\sum_i w_i}
   $$
 
   A step at $C=512$ advances 512 requests at once, carrying $64\times$ the weight of a step at $C=8$.
+
 - **Time Share (step / wall-clock weighted) → Approximate rollout step wall time**
+
   $$
   T_{\text{wall}} \propto \sum_i \frac{w_i}{C_i} \cdot \text{TPOT}(C_i / k)
   $$
@@ -102,7 +107,7 @@ Scaling $G$ makes the structural trade-off unmistakable: **adding GPUs to `DEP` 
 
 Finally, we apply two reality checks to this multi-GPU projection:
 
-1. **Fixed-overhead sensitivity ($+\delta$):** re-evaluate each `(G, topology)` row with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
+1. **Fixed-overhead sensitivity** ($+\delta$): re-evaluate each `(G, topology)` row with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
 2. **Critical-path straggler & Prefill capacity checks:** remember that Time Share still approximates the slowest trajectory (whose total time also includes non-GPU tool/sandbox latency and whose burst acceleration shifts when the tail begins), and size **Prefill separately**—where heavy multi-turn prefix reuse makes **prefix-cache conversation capacity** (where a shared DEP pool caches ~$3.5\times$ more conversations per GPU than `TEP8`) and scheduling/KV-transfer overhead far more decisive than compute SOL.
 
 ---
