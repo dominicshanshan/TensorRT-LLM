@@ -32,7 +32,7 @@ Empirical decode concurrency traces illustrate how skewed this dynamic regime is
 | 256                           | 18%                   | 42%                             |
 | 512                           | 4%                    | 15%                             |
 
-Nearly **27% of wall-clock time** is spent at $\le 8$ requests per engine producing just **2% of tokens**, whereas $\ge 256$ takes **22% of wall time** while generating **57% of tokens**. Because each multi-turn trajectory is strictly serial, it benefits from lower latency (TPOT), not higher aggregate throughput: burst-phase latency taxes the early turns of long trajectories, while tail-phase latency governs how quickly stragglers finish. Evaluating a system at a single fixed concurrency inevitably blinds you to half of the problem.
+Nearly **27% of wall-clock time** is spent at ≤ 8 requests per engine producing just **2% of tokens**, whereas ≥ 256 takes **22% of wall time** while generating **57% of tokens**. Because each multi-turn trajectory is strictly serial, it benefits from lower latency (TPOT), not higher aggregate throughput: burst-phase latency taxes the early turns of long trajectories, while tail-phase latency governs how quickly stragglers finish. Evaluating a system at a single fixed concurrency inevitably blinds you to half of the problem.
 
 ---
 
@@ -82,7 +82,7 @@ $$
 \bar{L} = \frac{1}{N}\sum_{r=1}^{N}\sum_{t \in r}\text{TPOT}(C_{t}) \propto \frac{\sum_{i} w_{i} \cdot \text{TPOT}(C_{i} / k)}{\sum_{i} w_{i}}
 $$
 
-A step at $C=512$ advances 512 requests at once, carrying $64\times$ the weight of a step at $C=8$.
+A step at `C = 512` advances 512 requests at once, carrying 64× the weight of a step at `C = 8`.
 
 **Time Share (active-second weighted) → Tracks rollout step wall time**
 
@@ -109,8 +109,8 @@ Scaling $G$ makes the structural trade-off unmistakable: **adding GPUs to `DEP` 
 
 Finally, we apply two reality checks to this multi-GPU projection:
 
-1. **Fixed-overhead sensitivity** ($+\delta$): re-evaluate each `(G, topology)` row with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
-2. **Critical-path straggler & Prefill capacity checks:** remember that Time Share still approximates the slowest trajectory (whose total time also includes non-GPU tool/sandbox latency and whose burst acceleration shifts when the tail begins), and size **Prefill separately**—where heavy multi-turn prefix reuse makes **prefix-cache conversation capacity** (where a shared DEP pool caches ~$3.5\times$ more conversations per GPU than `TEP8`) and scheduling/KV-transfer overhead far more decisive than compute SOL.
+1. **Fixed-overhead sensitivity (+δ):** re-evaluate each `(G, topology)` row with `+5 ms` and `+10 ms` of realistic runtime overhead on top of pure SOL (later calibrated against real traces in Step 3) so narrow theoretical wins that vanish in practice are filtered out early.
+2. **Critical-path straggler & Prefill capacity checks:** remember that Time Share still approximates the slowest trajectory (whose total time also includes non-GPU tool/sandbox latency and whose burst acceleration shifts when the tail begins), and size **Prefill separately**—where heavy multi-turn prefix reuse makes **prefix-cache conversation capacity** (where a shared DEP pool caches ~3.5× more conversations per GPU than `TEP8`) and scheduling/KV-transfer overhead far more decisive than compute SOL.
 
 ---
 
