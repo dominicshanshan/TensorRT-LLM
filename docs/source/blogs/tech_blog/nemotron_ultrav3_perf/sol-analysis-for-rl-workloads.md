@@ -92,26 +92,16 @@ $$
 
 Every active second carries weight 1 regardless of $C$, giving full weight to the low-concurrency tail where each step advances wall-clock time just as much as a high-concurrency step.
 
-Sweeping the decode GPU budget from `16` to `128` GPUs—with each decode layout on its own row and total decode GPUs in the first column—shows how the winning configuration shifts across both Steady (steps 3–5, single batch in flight) and Burst (steps 1–2, two overlapping batches peaking near `1,000` requests) regimes (values are mean SOL TPOT in `ms` with relative ratio vs. 32-GPU `2×DEP16 = 1.00` in parentheses; `-` indicates HBM OOM where per-engine concurrency exceeds the memory-check limit):
+Sweeping the decode GPU budget from `16` to `128` GPUs—grouped by total decode GPUs in the first column with each candidate decode layout aligned line-by-line—shows how the winning configuration shifts across both Steady (steps 3–5, single batch in flight) and Burst (steps 1–2, two overlapping batches peaking near `1,000` requests) regimes (values are mean SOL TPOT in `ms` with relative ratio vs. 32-GPU `2×DEP16 = 1.00` in parentheses; `-` indicates HBM OOM where per-engine concurrency exceeds the memory-check limit):
 
-| Decode GPUs | Decode Layout | Work Share Steady (ms / rel) | Work Share Burst (ms / rel) | Time Share Steady (ms / rel) | Time Share Burst (ms / rel) |
-| ----------: | ------------- | ---------------------------: | --------------------------: | ---------------------------: | --------------------------: |
-| 16          | `2×TEP8`      | `-`                          | `-`                         | `-`                          | `-`                         |
-| 16          | `1×DEP16`     | 19.4 (1.11)                  | `-`                         | 16.2 (1.12)                  | `-`                         |
-| 32          | `4×TEP8`      | 19.1 (1.10)                  | `-`                         | **12.2 (0.84)**              | `-`                         |
-| 32          | `2×DEP16`     | 17.5 (1.00)                  | 19.3 (1.00)                 | 14.5 (1.00)                  | 17.4 (1.00)                 |
-| 32          | `1×DEP32`     | **13.8 (0.79)**              | **15.4 (0.80)**             | **12.2 (0.84)**              | **14.1 (0.81)**             |
-| 48          | `6×TEP8`      | 16.8 (0.96)                  | `-`                         | **10.4 (0.72)**              | `-`                         |
-| 48          | `3×DEP16`     | **16.6 (0.95)**              | **18.0 (0.94)**             | 13.6 (0.94)                  | **16.3 (0.94)**             |
-| 64          | `8×TEP8`      | 15.0 (0.86)                  | 18.8 (0.97)                 | **9.1 (0.63)**               | 14.2 (0.81)                 |
-| 64          | `4×DEP16`     | 16.1 (0.92)                  | 17.4 (0.90)                 | 13.1 (0.91)                  | 15.6 (0.90)                 |
-| 64          | `2×DEP32`     | **12.8 (0.74)**              | **13.8 (0.71)**             | 11.3 (0.78)                  | **12.8 (0.74)**             |
-| 96          | `12×TEP8`     | 12.6 (0.72)                  | 16.4 (0.85)                 | **7.6 (0.52)**               | **12.0 (0.69)**             |
-| 96          | `6×DEP16`     | 15.2 (0.87)                  | 16.5 (0.86)                 | 12.3 (0.85)                  | 14.7 (0.84)                 |
-| 96          | `3×DEP32`     | **12.4 (0.71)**              | **13.1 (0.68)**             | 10.9 (0.76)                  | 12.3 (0.70)                 |
-| 128         | `16×TEP8`     | **10.9 (0.62)**              | 14.6 (0.76)                 | **6.5 (0.45)**               | **10.5 (0.60)**             |
-| 128         | `8×DEP16`     | 14.5 (0.83)                  | 15.9 (0.83)                 | 11.8 (0.82)                  | 14.0 (0.80)                 |
-| 128         | `4×DEP32`     | 12.1 (0.70)                  | **12.8 (0.66)**             | 10.7 (0.74)                  | 11.9 (0.68)                 |
+| Decode GPUs | Decode Layout | Work Share<br>Steady (ms / rel) | Work Share<br>Burst (ms / rel) | Time Share<br>Steady (ms / rel) | Time Share<br>Burst (ms / rel) |
+| ----------: | ------------- | ------------------------------: | -----------------------------: | ------------------------------: | -----------------------------: |
+| **16**      | `2×TEP8`<br>`1×DEP16` | `-`<br>19.4 (1.11) | `-`<br>`-` | `-`<br>16.2 (1.12) | `-`<br>`-` |
+| **32**      | `4×TEP8`<br>`2×DEP16`<br>`1×DEP32` | 19.1 (1.10)<br>17.5 (1.00)<br>**13.8 (0.79)** | `-`<br>19.3 (1.00)<br>**15.4 (0.80)** | **12.2 (0.84)**<br>14.5 (1.00)<br>**12.2 (0.84)** | `-`<br>17.4 (1.00)<br>**14.1 (0.81)** |
+| **48**      | `6×TEP8`<br>`3×DEP16` | 16.8 (0.96)<br>**16.6 (0.95)** | `-`<br>**18.0 (0.94)** | **10.4 (0.72)**<br>13.6 (0.94) | `-`<br>**16.3 (0.94)** |
+| **64**      | `8×TEP8`<br>`4×DEP16`<br>`2×DEP32` | 15.0 (0.86)<br>16.1 (0.92)<br>**12.8 (0.74)** | 18.8 (0.97)<br>17.4 (0.90)<br>**13.8 (0.71)** | **9.1 (0.63)**<br>13.1 (0.91)<br>11.3 (0.78) | 14.2 (0.81)<br>15.6 (0.90)<br>**12.8 (0.74)** |
+| **96**      | `12×TEP8`<br>`6×DEP16`<br>`3×DEP32` | 12.6 (0.72)<br>15.2 (0.87)<br>**12.4 (0.71)** | 16.4 (0.85)<br>16.5 (0.86)<br>**13.1 (0.68)** | **7.6 (0.52)**<br>12.3 (0.85)<br>10.9 (0.76) | **12.0 (0.69)**<br>14.7 (0.84)<br>12.3 (0.70) |
+| **128**     | `16×TEP8`<br>`8×DEP16`<br>`4×DEP32` | **10.9 (0.62)**<br>14.5 (0.83)<br>12.1 (0.70) | 14.6 (0.76)<br>15.9 (0.83)<br>**12.8 (0.66)** | **6.5 (0.45)**<br>11.8 (0.82)<br>10.7 (0.74) | **10.5 (0.60)**<br>14.0 (0.80)<br>11.9 (0.68) |
 
 Scaling $G$ makes the structural trade-off unmistakable: **adding GPUs to `DEP` hits diminishing returns immediately** (`1×DEP32 → 4×DEP32` moves Steady Work Share only from `13.8 → 12.1 ms` [`0.79 → 0.70`] and Steady Time Share from `12.2 → 10.7 ms` [`0.84 → 0.74`]) because every engine stays pinned to its dense weight-read floor. By contrast, once `G ≥ 64` gives `TEP8` enough aggregate HBM to absorb `1024`-request bursts without OOM, scaling out `TEP8` steadily crushes the low-concurrency tail—flipping Steady Time Share at 64 GPUs (`9.1` vs. `11.3 ms`, `0.63` vs. `0.78`), overtaking Burst Time Share by 96 GPUs, and beating `DEP32` on both Steady Work Share and Time Share by 128 GPUs.
 
