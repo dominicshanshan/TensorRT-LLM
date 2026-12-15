@@ -173,7 +173,50 @@ batch k (32 groups × 16 rollouts): complete when its LAST group finishes
 
 On each turn, the model emits a `<think>` reasoning block followed by a tool call (such as `grep`, file edit, or `pytest`), the Apptainer sandbox executes that command and appends its terminal output to the conversation, and the loop repeats until the agent finishes, where `git diff` is extracted and graded in a clean evaluation container against `FAIL_TO_PASS` and `PASS_TO_PASS` tests (`reward = 1` if all pass, else `0`).
 
-Two consequences make RL SWE inference optimization fundamentally different from standard throughput benchmarking:
+---
 
-1. **LLM inference is ~90% of rollout wall time:** Across 2,560 rollouts, the median agent loop takes `736 s`, of which **`660 s` (90%)** is spent inside LLM calls versus only `28 s` in sandbox command execution (`24 s` container spin-up and `14 s` final evaluation). Speeding up prefill and decode directly compresses rollout duration almost one-for-one.
-2. **Batch completion is gated by the slowest straggler:** A GRPO group of 16 rollouts completes only when its *slowest* attempt finishes, and a 32-group batch completes only when its *slowest* group finishes (`3,575 s` vs. a `1,278 s` group median in Step 1). Sizing and rate-matching prefill and decode engines must therefore account not only for average token rates, but also for multi-turn concurrency waves, KV-cache capacity, and long-horizon tail trajectories.
+## Rate-Matching Methodology
+
+To size and balance disaggregated Prefill/Decode (PD) serving for RL rollouts without running an expensive brute-force sweep over `N_configs × N_ratios × N_concurrency`, we borrow the core ideas of **Speed-of-Light (SOL) rate matching** from TensorRT LLM's disaggregated serving benchmark methodology.
+
+### Classical Rate Matching: Procedure, Formulation, and Goal
+
+In disaggregated serving, Context (CTX / prefill) and Generation (GEN / decode) run on separate GPU pools, and the **final goal of rate matching is to determine the optimal Context-to-Generation (`P:D`) server ratio** (`N_ctx : N_gen`) for a given GPU budget and latency target. Instead of testing every `P:D` ratio end-to-end, classical rate matching proceeds in three steps:
+
+1. **Benchmark CTX and GEN independently:**
+   - *Context-only (`OSL = 1`):* Sweep parallelism and batching knobs (`TP/DEP`, `max_batch_size`, `max_num_tokens`, MoE backend) to select the configuration that meets the TTFT target while maximizing per-instance context request rate `R_ctx` (req/s).
+   - *Generation-only:* Sweep parallelism and per-GPU batch sizes, measuring average inter-token latency (`ITL`, or TPOT) to obtain per-instance output token throughput `T_gen = C / ITL` (tokens/s) and request completion rate `R_gen = T_gen / OSL` (req/s) for average output length `OSL`.
+2. **Match production and consumption rates analytically:** Because end-to-end request throughput is bottlenecked by the slower stage, steady-state balance requires total context production rate to equal total generation consumption rate:
+
+   $$
+   R_{\text{system}} = \min\!\left(N_{\text{ctx}} \cdot R_{\text{ctx}},\; N_{\text{gen}} \cdot R_{\text{gen}}\right), \qquad N_{\text{ctx}} \cdot R_{\text{ctx}} = N_{\text{gen}} \cdot R_{\text{gen}} \;\Longrightarrow\; \frac{N_{\text{ctx}}}{N_{\text{gen}}} = \frac{R_{\text{gen}}}{R_{\text{ctx}}}
+   $$
+
+   Substituting this matched ratio yields the system's output token throughput per GPU at each interactivity operating point (`1 / ITL`), where `g_ctx` and `g_gen` are the GPUs per CTX and GEN server:
+
+   $$
+   \text{Output TPS/GPU} = \frac{N_{\text{gen}} \cdot T_{\text{gen}}}{N_{\text{ctx}} \cdot g_{\text{ctx}} + N_{\text{gen}} \cdot g_{\text{gen}}} = \frac{T_{\text{gen}}}{g_{\text{ctx}} \cdot (R_{\text{gen}} / R_{\text{ctx}}) + g_{\text{gen}}}
+   $$
+
+3. **Select a deployable integer `P:D` ratio:** Each frontier point's continuous `N_ctx / N_gen` ratio is rounded to an integer `P:D` deployment within the hardware topology budget (`N_ctx × g_ctx + N_gen × g_gen ≤ G_total`, typically rounding `N_ctx` up so arrival bursts do not bottleneck TTFT), and only those frontier candidates are validated end-to-end.
+
+### Static Pareto Sweeps vs. Dynamic Concurrency in SWE RL
+
+In standard online-serving benchmarks, rate matching is evaluated across a discrete grid of **fixed concurrencies**—such as `1, 4, 8, 16, ..., 1024`—under stationary `(ISL, OSL)` request streams. Low concurrencies map out the low-latency, high-interactivity (`tok/s/user`) end of the Pareto frontier, while high concurrencies map out the maximum throughput-per-GPU (`tok/s/GPU`) end, showcasing peak capability on a target GPU architecture.
+
+In our agentic SWE RL workload, however, **concurrency is never fixed**. Figure 1 plots the measured in-flight conversations across pipeline stages during one step of a `1P2D` GB200 run (`1×DEP32` prefill + `2×DEP16` decode):
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_inflight_concurrency.jpg" alt="Stacked timeline of in-flight conversations across decode, prefill, queueing, and routing stages over 3,024 seconds of Step 1 in a 1P2D SWE RL rollout on GB200." width="900">
+</figure>
+</div>
+<p align="center"><em>Figure 1: Dynamic in-flight concurrency over the timeline of Step 1 in a 1P2D SWE RL rollout (`1×DEP32` prefill + `2×DEP16` decode, 512 trajectories).</em></p>
+
+Tracking the y-axis (active prefill and decode concurrency) as the x-axis timeline advances (`0 → 3,024 s`) reveals three distinct regimes within a single step:
+
+- **Batch-start prefill burst (`0–60 s`):** All uncached Turn-1 prompts arrive together, driving prefill plus queue concurrency above `400` conversations while decode concurrency starts at `0` and ramps up as completed prefills transfer KV cache over NIXL.
+- **Multi-turn decode wave (`60–600 s`):** Decode concurrency climbs to a peak of `433` active conversations, whereas active prefill concurrency drops sharply to `~10–30` conversations because ~98% of prompt tokens hit KV cache and trajectories stagger across sandbox tool executions.
+- **Long straggler tail (`600–3,024 s`):** As faster rollouts finish, decode concurrency decays continuously from `~170` down to `1–5` straggler conversations (with prefill near `0`) over the remaining 40 minutes of the step.
+
+Because prefill and decode peak at different times along the x-axis—and because a single step sweeps from `400+` concurrent requests down to `< 10`—no single fixed-concurrency operating point represents the workload. Adapting rate matching to RL therefore requires replacing a static concurrency point with an analysis across the full dynamic prefill and decode concurrency trajectory.
