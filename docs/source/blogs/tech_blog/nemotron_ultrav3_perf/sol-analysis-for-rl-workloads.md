@@ -94,8 +94,8 @@ Every active second carries weight 1 regardless of $C$, giving full weight to th
 
 Sweeping the decode GPU budget from `16` to `128` GPUs—grouped by total decode GPUs in the first column with each candidate decode layout aligned line-by-line—shows how the winning configuration shifts across both Steady (steps 3–5, single batch in flight) and Burst (steps 1–2, two overlapping batches peaking near `1,000` requests) regimes (values are mean SOL TPOT in `ms` with relative ratio vs. 32-GPU `2×DEP16 = 1.00` in parentheses; `-` indicates HBM OOM where per-engine concurrency exceeds the memory-check limit):
 
-| Decode GPUs | Decode Layout | Work Share<br>Steady (ms / rel) | Work Share<br>Burst (ms / rel) | Time Share<br>Steady (ms / rel) | Time Share<br>Burst (ms / rel) |
-| ----------: | ------------- | ------------------------------: | -----------------------------: | ------------------------------: | -----------------------------: |
+| Decode GPUs | Decode Layout | Work Share<br>Steady: ms (vs. 2×DEP16) | Work Share<br>Burst: ms (vs. 2×DEP16) | Time Share<br>Steady: ms (vs. 2×DEP16) | Time Share<br>Burst: ms (vs. 2×DEP16) |
+| ----------: | ------------- | -------------------------------------: | ------------------------------------: | -------------------------------------: | ------------------------------------: |
 | **16**      | `2×TEP8`<br>`1×DEP16` | `-`<br>19.4 (1.11) | `-`<br>`-` | `-`<br>16.2 (1.12) | `-`<br>`-` |
 | **32**      | `4×TEP8`<br>`2×DEP16`<br>`1×DEP32` | 19.1 (1.10)<br>17.5 (1.00)<br>**13.8 (0.79)** | `-`<br>19.3 (1.00)<br>**15.4 (0.80)** | **12.2 (0.84)**<br>14.5 (1.00)<br>**12.2 (0.84)** | `-`<br>17.4 (1.00)<br>**14.1 (0.81)** |
 | **48**      | `6×TEP8`<br>`3×DEP16` | 16.8 (0.96)<br>**16.6 (0.95)** | `-`<br>**18.0 (0.94)** | **10.4 (0.72)**<br>13.6 (0.94) | `-`<br>**16.3 (0.94)** |
