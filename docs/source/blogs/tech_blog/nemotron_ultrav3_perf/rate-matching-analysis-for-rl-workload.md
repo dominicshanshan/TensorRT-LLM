@@ -192,7 +192,7 @@ In disaggregated serving, Context (CTX / prefill) and Generation (GEN / decode) 
    R_{\text{system}} = \min\!\left(N_{\text{ctx}} \cdot R_{\text{ctx}},\; N_{\text{gen}} \cdot R_{\text{gen}}\right), \qquad N_{\text{ctx}} \cdot R_{\text{ctx}} = N_{\text{gen}} \cdot R_{\text{gen}} \;\Longrightarrow\; \frac{N_{\text{ctx}}}{N_{\text{gen}}} = \frac{R_{\text{gen}}}{R_{\text{ctx}}}
    $$
 
-   Substituting this matched ratio yields the system's output token throughput per GPU at each interactivity operating point (`1 / ITL`), where `g_ctx` and `g_gen` are the GPUs per CTX and GEN server:
+   Substituting this matched ratio yields the system's output token throughput per GPU at each interactivity operating point (`1 / ITL`)[^tps-vars]:
 
    $$
    \text{Output TPS/GPU} = \frac{N_{\text{gen}} \cdot T_{\text{gen}}}{N_{\text{ctx}} \cdot g_{\text{ctx}} + N_{\text{gen}} \cdot g_{\text{gen}}} = \frac{T_{\text{gen}}}{g_{\text{ctx}} \cdot (R_{\text{gen}} / R_{\text{ctx}}) + g_{\text{gen}}}
@@ -219,4 +219,47 @@ Tracking the y-axis (active prefill and decode concurrency) as the x-axis timeli
 - **Multi-turn decode wave (`60–600 s`):** Decode concurrency climbs to a peak of `433` active conversations, whereas active prefill concurrency drops sharply to `~10–30` conversations because ~98% of prompt tokens hit KV cache and trajectories stagger across sandbox tool executions.
 - **Long straggler tail (`600–3,024 s`):** As faster rollouts finish, decode concurrency decays continuously from `~170` down to `1–5` straggler conversations (with prefill near `0`) over the remaining 40 minutes of the step.
 
-Because prefill and decode peak at different times along the x-axis—and because a single step sweeps from `400+` concurrent requests down to `< 10`—no single fixed-concurrency operating point represents the workload. Adapting rate matching to RL therefore requires replacing a static concurrency point with an analysis across the full dynamic prefill and decode concurrency trajectory.
+Because prefill and decode peak at different times along the x-axis—and because a single step sweeps from `400+` concurrent requests down to `< 10`—no single fixed-concurrency operating point represents the workload.
+
+### Distribution-Driven Concurrency Sweep: Selecting Concurrencies from the Real Workload
+
+To adapt rate matching to a dynamic rollout without sweeping an arbitrary grid from `1` to `1,024` on every engine, we **derive our benchmark concurrency targets directly from the empirical per-step concurrency distribution**—selecting the concurrency buckets where the real RL workload spends most of its work and wall-clock time.
+
+For every second of each rollout step (`Steps 1–2` dual-batch startup and `Steps 3–5` single-batch steady state), we record the active calls `x` inside each engine and map that second to its nearest power-of-two bin `C = 2^round(log2 max(x, 1))` (so `C = 32` spans `22.6 ≤ x < 45.3`, `C = 64` spans `45.3 ≤ x < 90.5`, and `≤ 1` captures `x < 1.41`). Each bin is then aggregated under two complementary views:
+
+- **Work share:** weights each second by the tokens processed in that second (context tokens computed on prefill, or output tokens emitted on decode), revealing *where the bulk of token work actually executes*.
+- **Time share:** counts every wall-clock second equally, revealing *where the step spends wall-clock time* (including idle prefill intervals and the low-concurrency decode straggler tail).
+
+Figures 2 and 3 show these power-of-two distributions for the `1×DEP32` prefill engine and for one `DEP16` decode engine across a 5-step `1P2D` run:
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_prefill_concurrency_dist.jpg" alt="Work share and time share by power-of-two concurrency bin on the 1xDEP32 prefill engine across Steps 1-2, Step 3, Step 4, and Step 5." width="900">
+</figure>
+</div>
+<p align="center"><em>Figure 2: Distribution by concurrency on the prefill engine (`1×DEP32`). Steady-state work concentrates in `C = 16` (`21–29%`) and `C = 32` (`36–45%`), while `34–48%` of wall-clock seconds sit at `≤ 1` call in flight.</em></p>
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_decode_concurrency_dist.jpg" alt="Work share and time share by power-of-two concurrency bin on one DEP16 decode engine across Steps 1-2, Step 3, Step 4, and Step 5." width="900">
+</figure>
+</div>
+<p align="center"><em>Figure 3: Distribution by concurrency on one decode engine (`DEP16`). Steady-state token generation concentrates in `C = 128` (`27–31%`) and `C = 256` (`48–52%`), shifting up to `C = 256–512` during the `Steps 1–2` dual-batch overlap, while wall-clock time spreads across the `C = 4–64` tail.</em></p>
+
+Next, zooming into each engine's busiest power-of-two bins at fine bucket resolution (`2`-call buckets on prefill, `4`-call buckets on decode) pinpoints the narrowest contiguous concurrency band carrying **half of all steady-state work (`Steps 3–5`)**:
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_prefill_busiest_bins.jpg" alt="Fine-grained 2-call bucket work share across the C=8, C=16, C=32, and C=64 bins on the 1xDEP32 prefill engine, highlighting the 11-31 steady-state band." width="900">
+</figure>
+</div>
+<p align="center"><em>Figure 4: Busiest concurrency bins on the prefill engine (`1×DEP32`). Over half (`51%`) of all steady-state prefill work falls inside a narrow band of **`11–31` calls in flight** across the `C = 16` and `C = 32` bins.</em></p>
+
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_decode_busiest_bins.jpg" alt="Fine-grained 4-call bucket work share across the C=128 and C=256 bins on one DEP16 decode engine, highlighting the 174-226 steady-state band." width="900">
+</figure>
+</div>
+<p align="center"><em>Figure 5: Busiest concurrency bins on one decode engine (`DEP16`). Over half (`52%`) of all steady-state decode work falls inside **`174–226` calls in flight** straddling the boundary between `C = 128` and `C = 256`.</em></p>
+
+[^tps-vars]: In the `Output TPS/GPU` formula, `N_ctx` and `N_gen` are the numbers of Context (prefill) and Generation (decode) server instances deployed (e.g., `N_ctx = 1, N_gen = 2` in `1P2D`); `T_gen = C / ITL` is the output token throughput (`tokens/s`) of **one** Generation server instance from the `gen-only` sweep (so `N_gen · T_gen` is total system output `tokens/s`); and `g_ctx` and `g_gen` are the GPUs per Context and Generation server instance (`TP × PP` or `DEP` world size, e.g., `g_ctx = 32` for `DEP32` and `g_gen = 16` for `DEP16`, giving `N_ctx · g_ctx + N_gen · g_gen = 64` total GPUs). Dividing numerator and denominator by `N_gen` cancels the instance count and substitutes `N_ctx / N_gen = R_gen / R_ctx`.
