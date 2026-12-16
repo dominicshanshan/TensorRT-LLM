@@ -299,6 +299,44 @@ Once the concurrency grid is fixed, we also need representative `input_length` (
 Two workload targets follow directly from these measurements:
 
 - **Effective uncached `new ISL = 553` and `OSL = 120`:** After Turn 1's initial prompt is cached, prefix-cache hit rates stay around **`98%`** on the prefill engine (`41,709` cached tokens on average) and **`87%–94%`** on the decode engine (`38,815` cached tokens on average)—a hallmark of multi-turn agentic RL workloads. As a result, the new input tokens that prefill actually needs to compute average **`553` tokens** across steps (`p50 = 548` pooled across all `189,950` requests in Figure 6, with `93.9%` under `2k`), while the generated output length per turn averages **`120` tokens**.
+- **Caveat — Turn-1 uncached cold start (`~6.1k` input tokens):** On the very first turn of each rollout, no prefix tokens exist in the KV cache yet, so the prefill engine must compute the full initial system/tool prompt and problem statement—roughly **`6.1k` tokens** on average—before subsequent turns settle into the `~98%`-cached `new ISL = 553` regime.
 - **Per-request KV transfer stays mostly under `8k` tokens (`91%` cumulative probability):** Because conversation-affinity routing keeps most prior turns resident in the target decode engine's KV cache, Figure 7 shows that **`91.2%`** of all `189,950` requests transfer **`≤ 8k` attention KV tokens** over NIXL (`p50 = 985` tokens).
+
+### Context-Only and Generation-Only Minimal Sweep Configuration
+
+With the workload's concurrency and sequence-length targets established, we construct a minimal standalone sweep for both **Context-Only (`ctx-only`)** and **Generation-Only (`gen-only`)** under our **`64`-GPU total cluster budget** (where each prefill or decode server pool is bounded to `≤ 32` GPUs so both pools fit within `64` GPUs).
+
+#### Context-Only (`ctx-only`) Sweep
+
+- **Server world size (`32` ranks, `DEP` parallelism only):** `DEP32` (pure Data + Expert Parallelism across `32` GPUs).
+- **MoE backend kernel sets (`3` choices):** `CUTLASS`, `TRTLLM`, and `MEGAMOE`.
+- **Scheduler and chunked-prefill settings:** `max_batch_size = 32` per rank with **chunked prefill enabled** (`enable_chunked_prefill: true`), sweeping **`max_num_tokens = 4096`** and **`max_num_tokens = 8192`**.
+- **Concurrency sweep points (`19` points):** `12, 14, 16, 18, 20, 22, 26, 30, 34, 38, 42, 46, 64, 68, 72, 76, 80, 84, 88`.
+
+| Context-Only Sweep Dimension | Tested Values | Count |
+| --- | --- | ---: |
+| **Parallelism & ranks** | `DEP32` (`32` ranks) | **`1`** |
+| **Context-only concurrency (`C`)** | `12, 14, 16, 18, 20, 22, 26, 30, 34, 38, 42, 46, 64, 68, 72, 76, 80, 84, 88` | **`19`** |
+| **MoE backend kernels** | `CUTLASS`, `TRTLLM`, `MEGAMOE` | **`3`** |
+| **Chunked prefill & batching** | `enable_chunked_prefill = true`, `max_batch_size = 32` per rank, `max_num_tokens ∈ {4096, 8192}` | **`2`** |
+| **Total `ctx-only` sweep rounds** | **`1 × 19 × 3 × 2`** | **`114`** |
+
+#### Generation-Only (`gen-only`) Sweep
+
+- **Parallelism and `max_batch_size` (`4` configurations within `≤ 32` GPUs/server):**
+  - **`TEP8`** (`8` ranks, Tensor + Expert Parallelism): `max_batch_size = 64`
+  - **`DEP16`** (`16` ranks, Data + Expert Parallelism): `max_batch_size = 32` and `64`
+  - **`DEP32`** (`32` ranks, Data + Expert Parallelism): `max_batch_size = 32`
+- **MoE backend kernel sets (`3` choices, same as Context-Only):** `CUTLASS`, `TRTLLM`, and `MEGAMOE`.
+- **Concurrency sweep points (`22` points):** `118, 126, 138, 148, 151, 170, 174, 178, 182, 186, 190, 194, 198, 202, 204, 208, 212, 216, 220, 360, 396, 430`.
+
+| Generation-Only Sweep Dimension | Tested Values | Count |
+| --- | --- | ---: |
+| **Parallelism × `max_batch_size`** | `TEP8 (mb = 64)`, `DEP16 (mb = 32)`, `DEP16 (mb = 64)`, `DEP32 (mb = 32)` | **`4`** |
+| **Generation-only concurrency (`C`)** | `118, 126, 138, 148, 151, 170, 174, 178, 182, 186, 190, 194, 198, 202, 204, 208, 212, 216, 220, 360, 396, 430` | **`22`** |
+| **MoE backend kernels** | `CUTLASS`, `TRTLLM`, `MEGAMOE` | **`3`** |
+| **Total `gen-only` sweep rounds** | **`4 × 22 × 3`** | **`264`** |
+
+All `114` context-only and `264` generation-only sweep rounds are executed via TensorRT LLM's [`benchmark_serving.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/serve/scripts/benchmark_serving.py) client (see the [`trtllm-serve` benchmarking guide](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/commands/trtllm-serve/run-benchmark-with-trtllm-serve.md) and the [disaggregated Slurm benchmark README](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/disaggregated/slurm/benchmark/README.md)).
 
 [^tps-vars]: In the `Output TPS/GPU` formula, `N_ctx` and `N_gen` are the numbers of Context (prefill) and Generation (decode) server instances deployed (e.g., `N_ctx = 1, N_gen = 2` in `1P2D`); `T_gen = C / ITL` is the output token throughput (`tokens/s`) of **one** Generation server instance from the `gen-only` sweep (so `N_gen · T_gen` is total system output `tokens/s`); and `g_ctx` and `g_gen` are the GPUs per Context and Generation server instance (`TP × PP` or `DEP` world size, e.g., `g_ctx = 32` for `DEP32` and `g_gen = 16` for `DEP16`, giving `N_ctx · g_ctx + N_gen · g_gen = 64` total GPUs). Dividing numerator and denominator by `N_gen` cancels the instance count and substitutes `N_ctx / N_gen = R_gen / R_ctx`.
