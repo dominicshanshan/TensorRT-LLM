@@ -3,24 +3,13 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Rate-Matching Analysis for RL Workload
+# Benchmark for RL Workload
 
 By NVIDIA TensorRT LLM team
 
 ## RL SWE Workloads
 
 Reinforcement learning (RL) for software engineering (SWE) trains a language model to fix real-world code bugs through trial, execution, and test verification. Unlike online chat serving—where independent user requests arrive continuously and finish in a single response—an RL SWE workload runs hundreds of autonomous coding agents in parallel inside isolated Linux containers, grades their code patches against unit tests, and updates the model weights in discrete steps.
-
-### Core Terminology
-
-For readers new to RL post-training and agentic SWE benchmarks, the workload is organized around six concepts:
-
-- **Instance (Problem):** One real GitHub bug report from the dataset, paired with a pre-built container image checked out at the exact buggy repository commit.
-- **Rollout (Trajectory):** One complete, independent attempt by an agent to solve one instance. Inside its own sandbox container, the agent loops between calling the LLM and running shell commands until it submits a patch or hits a turn/time limit.
-- **GRPO Group:** A set of independent rollouts (here **16**) sampled for the *same* instance. Group Relative Policy Optimization (GRPO) compares the test rewards across the 16 attempts on the same bug to reinforce successful trajectories without needing a separate critic model.
-- **Step:** One RL training iteration. A step collects a fixed batch of finished groups (here **32** instances × **16** rollouts = **512** rollouts), computes policy gradients, updates the model weights, and pushes the new weights (**refit**) to the inference engines.
-- **Async Step:** An overlapping pipeline mode where rollout generation is allowed to run **one batch ahead** of the trainer, so the inference engines generate the next step's rollouts while the trainer updates weights on the current step.
-- **Run:** A multi-step benchmark or training job (here **5 measured steps**, totaling **2,560** rollouts across **160** instances).
 
 ### The Dataset and How a Run Splits into Steps
 
@@ -37,13 +26,26 @@ Each JSONL record is strictly partitioned so the agent only sees the bug report 
 
 The workload shape is controlled by seven configuration knobs:
 
-- **`num_prompts_per_step: 32` (`PPS`):** Number of distinct SWE-bench bug reports drawn per training step. Combined with `data.shuffle: false`, each step always evaluates the same 32 repository issues.
-- **`num_generations_per_prompt: 16` (`GPP`):** Number of independent rollouts launched per bug report (`temperature = 1.0`), giving **`32 × 16 = 512` rollouts per step**. Each rollout boots its own Apptainer sandbox so file edits in one attempt never affect the other 15.
-- **`max_trajectory_age_steps: 1`:** Async staleness cap. Rollout generation may lead the trainer by at most **1** weight version, meaning trajectories generated under weight `v(k-1)` are valid for training Step `k+1`, keeping two 512-rollout batches active at the start of the run.
-- **`concurrency: 1024` (NeMo Gym):** Maximum simultaneous agent sessions (`2 × 32 × 16 = 1,024`), sized to hold both the current batch and the 1-step lookahead batch in flight at once.
-- **`agent_max_turns: 200`:** Per-rollout turn ceiling (not shared across the 16 rollouts of an instance). Most rollouts finish much earlier once the agent submits its patch (median ~66–74 turns).
-- **`swebench_agent_timeout: 3600 s` (plus `300 s` per command):** Wall-clock ceiling for one rollout's agent loop and for each individual shell command inside the sandbox.
-- **`--num-steps 5 --train-time-s 2400`:** Rollout-only benchmark driver controls. Instead of allocating separate training GPUs, the driver simulates a `2,400 s` (40-minute) non-colocated training step and then advances the weight version (`refit` stand-in) to release the next batch.
+```yaml
+grpo:
+  num_prompts_per_step: 32          # distinct SWE-bench issues drawn per step (PPS)
+  num_generations_per_prompt: 16    # independent rollouts per issue (GPP) -> 32 x 16 = 512 / step
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 1     # 1-step lookahead -> keeps 2 batches (1,024 rollouts) in flight
+
+data:
+  shuffle: false                    # deterministic instance order across runs
+
+swe_agents:                         # NeMo Gym / OpenHands sandbox settings
+  concurrency: 1024                 # max simultaneous agent sessions (2 x 32 x 16)
+  agent_max_turns: 200              # per-rollout turn ceiling (median ~66-74 turns)
+  swebench_agent_timeout: 3600      # rollout wall-clock timeout in seconds (300 s per shell cmd)
+
+rollout_benchmark:                  # rollout-only driver CLI (--num-steps 5 --train-time-s 2400)
+  num_steps: 5                      # 5 measured steps (2,560 rollouts across 160 instances)
+  train_time_s: 2400                # simulated 40-min training step before bumping weight version
+```
 
 ### Two Batches in Flight: The Asynchronous Timeline
 
@@ -74,66 +76,23 @@ What happens across this timeline illustrates why async RL behaves very differen
    - When a batch finishes **faster** than `2,400 s` (such as Batches 4 and 5), rollout latency is completely hidden behind training and the next step starts within `12–15 s`.
    - When a batch's slowest group takes **longer** than `2,400 s` (such as Batch 3 at `2,762 s`), only the excess beyond `2,400 s` (`~6 min`) is exposed as trainer idle wait.
 
-### Inside One Step: From 512 Sessions to Disaggregated Engines
+### Inside One Step and One Rollout: From 512 Sessions to 1P2D Engines
 
-The rollout count (`512` per batch, `1,024` during overlap) and the GPU engine topology are independent axes. All active OpenHands agent sessions send standard OpenAI Chat Completions requests into a single shared pool of disaggregated TensorRT LLM prefill and decode engines:
+The rollout count (`512` per batch, `1,024` while two batches overlap) and the GPU serving topology are independent axes. Across `16` GB200 nodes (`64` GPUs), all active OpenHands sandbox sessions send standard OpenAI Chat Completions requests through `16` NeMo Gym replicas and `8` HTTP frontends into one shared `1P2D` pool (`1×DEP32` prefill engine + `2×DEP16` decode engines), looping turn by turn until each rollout finishes and is graded (Figure 2):
 
-```text
- one step's 512 rollouts (1,024 while two batches overlap), Gym concurrency = 1,024
- ─────────────────────────────────────────────────────────────────────────────────────
-  record #0  ──► rollout 1 … rollout 16 ┐  OpenHands sessions, one apptainer sandbox each,
-  record #1  ──► rollout 1 … rollout 16 │  spread over 16 Gym replicas (one per node)
-    …                                   │
-  record #31 ──► rollout 1 … rollout 16 ┘
-                                         │  HTTP, OpenAI chat API: one call per turn,
-                                         ▼  never two in flight from one rollout
-         ┌─────────────── 8 frontends: tokenize and route ────────────────┐
-         │  ctx_router: one prefill engine, so every turn goes to it;     │
-         │  attention-DP affinity keeps each conversation on its rank:    │
-         │  ~98% of a prompt comes from the KV cache                      │
-         │                                                                │
-         │                     prefill engine (DEP32)                     │  1,024 tokens/rank/step,
-         │                                │  KV cache over NIXL           │  max batch 32/rank
-         │                ┌───────────────┴───────────────┐               │
-         │                ▼                               ▼               │
-         │     decode engine 1 (DEP16)         decode engine 2 (DEP16)    │  max batch 32/rank,
-         │                                                                │  4,096 tokens/rank/step
-         │  gen_router conversation: each conversation keeps its decode   │
-         │  engine, which still holds its KV from the last turn           │
-         └─────────────────── 64 GPUs = 16 GB200 nodes ───────────────────┘
-  engine-side load: LLM calls in flight mean 186, p50 71, p90 484, max 1,003
-```
+<div align="center">
+<figure>
+  <img src="../../media/nemotron_ultrav3_1p2d_pipeline_flow.jpg" alt="Five-swimlane pipeline flow diagram of one 512-rollout step across OpenHands sandboxes, 16 NeMo Gym replicas, 8 disaggregated frontends, 1xDEP32 prefill engine, and 2xDEP16 decode engines on 64 GB200 GPUs, including per-rollout loop breakdown and slowest-group straggler gating." width="960">
+</figure>
+</div>
+<p align="center"><em>Figure 2: End-to-end request pipeline across one step and one rollout in the 64-GPU `1P2D` layout (`1×DEP32` prefill + `2×DEP16` decode), showing multi-turn conversation-affinity routing, NIXL KV/Mamba transfer, and slowest-group batch completion.</em></p>
 
-Three properties of this request flow shape the inference workload:
+Four properties of this closed-loop pipeline govern system behavior:
 
-- **Strictly sequential turns keep average engine concurrency well below `1,024`:** Within a single rollout, Turn `n + 1` cannot start until Turn `n`'s generated command finishes executing in the Apptainer sandbox. Because sessions spend time booting containers, running shell commands, or running final unit-test evaluation—and finish at different times—the number of simultaneous LLM calls inside the engines averages `186` (`p50 = 71`, `p90 = 484`), spiking near `1,003` only at batch starts.
-- **Sharp prefill bursts at batch boundaries:** When a batch launches, `512` (or `1,024` at `t = 0`) uncached Turn-1 prompts of `~6.1k` tokens arrive within seconds, creating a bursty prefill queue at the start of every step while leaving the prefill engine lightly loaded between bursts.
-- **Conversation-affinity routing unlocks ~98% KV cache reuse:** On later turns, each request carries the full growing conversation history (mean `~43k` tokens), but pinning every turn of a rollout to the same attention-DP rank on prefill and the same decode engine serves **~98%** of prompt tokens from KV cache, leaving a median of only `~540` new observation tokens to prefill.
-
-### Inside One Rollout: Why the Slowest Group Sets Batch Time
-
-Zooming into a single rollout shows how an agent interacts with the model and why tail latency across rollouts dictates end-to-end step time:
-
-```text
-one rollout = OpenHands CodeActAgent loop (≤ 200 turns, ≤ 3,600 s) + final SWE eval
-   ┌────────────────────────────────────────────────────────────────┐
-   │ prompt ► model generates (<think> + tool call) ► apptainer     │
-   │ sandbox runs the command ► observation appended ► next turn    │
-   │ … repeat … ► agent finishes ► git diff = patch ► swebench eval │
-   └────────────────────────────────────────────────────────────────┘
-   2,560 rollouts (medians): agent loop 736 s, of which LLM calls
-   660 s (90%) and tool commands 28 s; plus runtime boot 24 s and eval 14 s
-
-batch k (32 groups × 16 rollouts): complete when its LAST group finishes
- group  1  ███████▌              half of the groups finish within 21 min (step 1 median 1,278 s)…
- group  2  █████████▌
-   …       ██████▌
- group 32  ████████████████████████▌  ◄── slowest group (step 1: 3,575 s)
-           └────── batch time ─────┘
- a group ends with its slowest of 16 rollouts; a batch ends with its slowest of 32 groups
-```
-
-On each turn, the model emits a `<think>` reasoning block followed by a tool call (such as `grep`, file edit, or `pytest`), the Apptainer sandbox executes that command and appends its terminal output to the conversation, and the loop repeats until the agent finishes, where `git diff` is extracted and graded in a clean evaluation container against `FAIL_TO_PASS` and `PASS_TO_PASS` tests (`reward = 1` if all pass, else `0`).
+- **Strictly sequential turns (~90% LLM time) keep engine concurrency far below `1,024`:** On each turn, the model emits a `<think>` block and a tool call (`grep`, file edit, or `pytest`), the Apptainer sandbox executes that command and appends its output, and only then can Turn `n + 1` begin. Across `2,560` rollouts, the median agent loop takes `736 s`—of which **`660 s` (90%)** is spent inside LLM calls versus `28 s` in shell commands (`24 s` sandbox boot and `14 s` final `FAIL_TO_PASS` / `PASS_TO_PASS` evaluation)—while simultaneous LLM calls in the engines average `186` (`p50 = 71`, `p90 = 484`), peaking near `1,003` only at batch starts.
+- **Sharp Turn-1 prefill bursts at batch boundaries:** When a batch launches, `512` (or `1,024` at `t = 0`) uncached first turns of `~6.1k` tokens arrive within seconds, creating a bursty queue on the `1×DEP32` prefill engine (`1,024` tokens/rank/step, `max_batch_size = 32`/rank) before leaving it lightly loaded between bursts.
+- **Conversation-affinity routing unlocks ~98% KV cache reuse:** Pinning every turn of a rollout to the same attention-DP rank on prefill (`ctx_router`) and the same `DEP16` decode engine (`gen_router`) serves **~98%** of growing multi-turn prompts (mean `~43k` tokens) from KV cache, leaving a median of only `~540` new observation tokens to prefill and transferring only newly appended KV + Mamba state over NIXL.
+- **Batch completion is gated by the slowest group:** Each GRPO group of `16` rollouts finishes only when its *slowest* rollout finishes, and a `32`-group batch finishes only when its *slowest* group finishes (`3,575 s` vs. a `1,278 s` group median in Step 1).
 
 ---
 
@@ -166,14 +125,14 @@ In disaggregated serving, Context (CTX / prefill) and Generation (GEN / decode) 
 
 In standard online-serving benchmarks, rate matching is evaluated across a discrete grid of **fixed concurrencies**—such as `1, 4, 8, 16, ..., 1024`—under stationary `(ISL, OSL)` request streams. Low concurrencies map out the low-latency, high-interactivity (`tok/s/user`) end of the Pareto frontier, while high concurrencies map out the maximum throughput-per-GPU (`tok/s/GPU`) end, showcasing peak capability on a target GPU architecture.
 
-In our agentic SWE RL workload, however, **concurrency is never fixed**. Figure 2 plots the measured in-flight conversations across pipeline stages during one step of a `1P2D` GB200 run (`1×DEP32` prefill + `2×DEP16` decode):
+In our agentic SWE RL workload, however, **concurrency is never fixed**. Figure 3 plots the measured in-flight conversations across pipeline stages during one step of a `1P2D` GB200 run (`1×DEP32` prefill + `2×DEP16` decode):
 
 <div align="center">
 <figure>
   <img src="../../media/nemotron_ultrav3_1p2d_inflight_concurrency.jpg" alt="Stacked timeline of in-flight conversations across decode, prefill, queueing, and routing stages over 3,024 seconds of Step 1 in a 1P2D SWE RL rollout on GB200." width="900">
 </figure>
 </div>
-<p align="center"><em>Figure 2: Dynamic in-flight concurrency over the timeline of Step 1 in a 1P2D SWE RL rollout (`1×DEP32` prefill + `2×DEP16` decode, 512 trajectories).</em></p>
+<p align="center"><em>Figure 3: Dynamic in-flight concurrency over the timeline of Step 1 in a 1P2D SWE RL rollout (`1×DEP32` prefill + `2×DEP16` decode, 512 trajectories).</em></p>
 
 Tracking the y-axis (active prefill and decode concurrency) as the x-axis timeline advances (`0 → 3,024 s`) reveals three distinct regimes within a single step:
 
@@ -192,21 +151,21 @@ For every second of each rollout step (`Steps 1–2` dual-batch startup and `Ste
 - **Work share:** weights each second by the tokens processed in that second (context tokens computed on prefill, or output tokens emitted on decode), revealing *where the bulk of token work actually executes*.
 - **Time share:** counts every wall-clock second equally, revealing *where the step spends wall-clock time* (including idle prefill intervals and the low-concurrency decode straggler tail).
 
-Figures 3 and 4 show these power-of-two distributions for the `1×DEP32` prefill engine and for one `DEP16` decode engine across a 5-step `1P2D` run:
+Figures 4 and 5 show these power-of-two distributions for the `1×DEP32` prefill engine and for one `DEP16` decode engine across a 5-step `1P2D` run:
 
 <div align="center">
 <figure>
   <img src="../../media/nemotron_ultrav3_1p2d_prefill_concurrency_dist.jpg" alt="Work share and time share by power-of-two concurrency bin on the 1xDEP32 prefill engine across Steps 1-2, Step 3, Step 4, and Step 5." width="900">
 </figure>
 </div>
-<p align="center"><em>Figure 3: Distribution by concurrency on the prefill engine (`1×DEP32`). Steady-state work concentrates in `C = 32` (`37–48%`) and `C = 64` (`17–24%`)—shifting to `C = 64` (`40%`) during `Steps 1–2`—while `30–39%` of steady-state wall-clock seconds sit at `≤ 1` call in flight.</em></p>
+<p align="center"><em>Figure 4: Distribution by concurrency on the prefill engine (`1×DEP32`). Steady-state work concentrates in `C = 32` (`37–48%`) and `C = 64` (`17–24%`)—shifting to `C = 64` (`40%`) during `Steps 1–2`—while `30–39%` of steady-state wall-clock seconds sit at `≤ 1` call in flight.</em></p>
 
 <div align="center">
 <figure>
   <img src="../../media/nemotron_ultrav3_1p2d_decode_concurrency_dist.jpg" alt="Work share and time share by power-of-two concurrency bin on one DEP16 decode engine across Steps 1-2, Step 3, Step 4, and Step 5." width="900">
 </figure>
 </div>
-<p align="center"><em>Figure 4: Distribution by concurrency on one decode engine (`DEP16`). Steady-state token generation concentrates in `C = 128` (`28–35%`) and `C = 256` (`40–51%`), shifting up to `C = 256–512` (`37%` each) during the `Steps 1–2` dual-batch overlap, while wall-clock time spreads across the `C = 4–64` tail.</em></p>
+<p align="center"><em>Figure 5: Distribution by concurrency on one decode engine (`DEP16`). Steady-state token generation concentrates in `C = 128` (`28–35%`) and `C = 256` (`40–51%`), shifting up to `C = 256–512` (`37%` each) during the `Steps 1–2` dual-batch overlap, while wall-clock time spreads across the `C = 4–64` tail.</em></p>
 
 Next, zooming into each engine's busiest power-of-two bins at fine bucket resolution (`2`-call buckets on prefill, `4`-call buckets on decode) pinpoints the narrowest contiguous concurrency band carrying **half of all steady-state work (`Steps 3–5`)**:
 
@@ -215,20 +174,20 @@ Next, zooming into each engine's busiest power-of-two bins at fine bucket resolu
   <img src="../../media/nemotron_ultrav3_1p2d_prefill_busiest_bins.jpg" alt="Fine-grained 2-call bucket work share across the C=32 and C=64 bins on the 1xDEP32 prefill engine, highlighting the 19-47 steady-state band and 64-90 startup band." width="900">
 </figure>
 </div>
-<p align="center"><em>Figure 5: Busiest concurrency bins on the prefill engine (`1×DEP32`). Half (`50%`) of all steady-state prefill work falls inside **`19–47` calls in flight** (grey band across `C = 32` and `C = 64`), while the `Steps 1–2` dual-batch startup concentrates `28%` of its work in **`64–90` calls in flight** (blue band).</em></p>
+<p align="center"><em>Figure 6: Busiest concurrency bins on the prefill engine (`1×DEP32`). Half (`50%`) of all steady-state prefill work falls inside **`19–47` calls in flight** (grey band across `C = 32` and `C = 64`), while the `Steps 1–2` dual-batch startup concentrates `28%` of its work in **`64–90` calls in flight** (blue band).</em></p>
 
 <div align="center">
 <figure>
   <img src="../../media/nemotron_ultrav3_1p2d_decode_busiest_bins.jpg" alt="Fine-grained 4-call bucket work share across the C=128 and C=256 bins on one DEP16 decode engine, highlighting the 170-222 steady-state band." width="900">
 </figure>
 </div>
-<p align="center"><em>Figure 6: Busiest concurrency bins on one decode engine (`DEP16`). Half (`50%`) of all steady-state decode work falls inside **`170–222` calls in flight** straddling the boundary between `C = 128` and `C = 256`.</em></p>
+<p align="center"><em>Figure 7: Busiest concurrency bins on one decode engine (`DEP16`). Half (`50%`) of all steady-state decode work falls inside **`170–222` calls in flight** straddling the boundary between `C = 128` and `C = 256`.</em></p>
 
 From these fine-grained distributions, we sample the concurrency sweep points directly from the buckets where real rollout work concentrates:
 
-- **Context-only (`ctx-only`) concurrency sweep points (from Figure 5):**
+- **Context-only (`ctx-only`) concurrency sweep points (from Figure 6):**
   `12, 14, 16, 18, 20, 22, 26, 30, 34, 38, 42, 46, 64, 68, 72, 76, 80, 84, 88`
-- **Generation-only (`gen-only`) concurrency sweep points per decode engine (from Figure 6):**
+- **Generation-only (`gen-only`) concurrency sweep points per decode engine (from Figure 7):**
   `118, 126, 138, 148, 151, 170, 174, 178, 182, 186, 190, 194, 198, 202, 204, 208, 212, 216, 220, 360, 396, 430`
 
 ### Determining Target Input and Output Sequence Lengths
@@ -249,20 +208,20 @@ Once the concurrency grid is fixed, we also need representative `input_length` (
   <img src="../../media/nemotron_ultrav3_1p2d_computed_ctx_tokens.jpg" alt="Distribution of computed prompt tokens per context request across 189,950 requests in Steps 1-5, with mean 867 and p50 548 tokens." width="860">
 </figure>
 </div>
-<p align="center"><em>Figure 7: Distribution of uncached prompt tokens actually computed per context request (`ctx_computed_tokens`, `n = 189,950`).</em></p>
+<p align="center"><em>Figure 8: Distribution of uncached prompt tokens actually computed per context request (`ctx_computed_tokens`, `n = 189,950`).</em></p>
 
 <div align="center">
 <figure>
   <img src="../../media/nemotron_ultrav3_1p2d_transferred_kv_tokens.jpg" alt="Distribution of transferred attention KV tokens per request across 189,950 requests in Steps 1-5, showing 91.2% cumulative probability at or below 8k tokens." width="860">
 </figure>
 </div>
-<p align="center"><em>Figure 8: Distribution of attention KV tokens transferred from prefill to decode per request (`prompt_tokens − cached_on_GEN`, `n = 189,950`), where `91.2%` of requests transfer `≤ 8k` tokens.</em></p>
+<p align="center"><em>Figure 9: Distribution of attention KV tokens transferred from prefill to decode per request (`prompt_tokens − cached_on_GEN`, `n = 189,950`), where `91.2%` of requests transfer `≤ 8k` tokens.</em></p>
 
 Two workload targets follow directly from these measurements:
 
-- **Effective uncached `new ISL = 553` and `OSL = 120`:** After Turn 1's initial prompt is cached, prefix-cache hit rates stay around **`98%`** on the prefill engine (`41,709` cached tokens on average) and **`87%–94%`** on the decode engine (`38,815` cached tokens on average)—a hallmark of multi-turn agentic RL workloads. As a result, the new input tokens that prefill actually needs to compute average **`553` tokens** across steps (`p50 = 548` pooled across all `189,950` requests in Figure 7, with `93.9%` under `2k`), while the generated output length per turn averages **`120` tokens**.
+- **Effective uncached `new ISL = 553` and `OSL = 120`:** After Turn 1's initial prompt is cached, prefix-cache hit rates stay around **`98%`** on the prefill engine (`41,709` cached tokens on average) and **`87%–94%`** on the decode engine (`38,815` cached tokens on average)—a hallmark of multi-turn agentic RL workloads. As a result, the new input tokens that prefill actually needs to compute average **`553` tokens** across steps (`p50 = 548` pooled across all `189,950` requests in Figure 8, with `93.9%` under `2k`), while the generated output length per turn averages **`120` tokens**.
 - **Caveat — Turn-1 uncached cold start (`~6.1k` input tokens):** On the very first turn of each rollout, no prefix tokens exist in the KV cache yet, so the prefill engine must compute the full initial system/tool prompt and problem statement—roughly **`6.1k` tokens** on average—before subsequent turns settle into the `~98%`-cached `new ISL = 553` regime.
-- **Per-request KV transfer stays mostly under `8k` tokens (`91%` cumulative probability):** Because conversation-affinity routing keeps most prior turns resident in the target decode engine's KV cache, Figure 8 shows that **`91.2%`** of all `189,950` requests transfer **`≤ 8k` attention KV tokens** over NIXL (`p50 = 985` tokens).
+- **Per-request KV transfer stays mostly under `8k` tokens (`91%` cumulative probability):** Because conversation-affinity routing keeps most prior turns resident in the target decode engine's KV cache, Figure 9 shows that **`91.2%`** of all `189,950` requests transfer **`≤ 8k` attention KV tokens** over NIXL (`p50 = 985` tokens).
 
 ### Context-Only and Generation-Only Minimal Sweep Configuration
 
