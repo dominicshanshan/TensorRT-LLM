@@ -230,4 +230,50 @@ With the workload's concurrency and sequence-length targets established, we cons
 
 All `114` context-only and `264` generation-only sweep rounds are executed via TensorRT LLM's [`benchmark_serving.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/serve/scripts/benchmark_serving.py) client (see the [`trtllm-serve` benchmarking guide](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/commands/trtllm-serve/run-benchmark-with-trtllm-serve.md) and the [disaggregated Slurm benchmark README](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/disaggregated/slurm/benchmark/README.md)).
 
+---
+
+## Performance Optimization
+
+### Rate-Matching Results: Winning Engine Configs and Target `P:D` Ratio
+
+Across all `114` context-only and `264` generation-only sweep rounds, the winning standalone configurations for the two disaggregated roles are:
+
+| Role | Winning Sweep Configuration | Parallelism & Ranks | `max_batch_size` (per rank) | `max_num_tokens` | MoE Backend | Peak Single-Server Rate |
+| --- | --- | --- | ---: | ---: | --- | ---: |
+| **Context (`CTX`)** | `DEP32-mbs32-mnt8k-MEGAMOE` | `DEP32` (`32` GPUs) | `32` | `8,192` | `MEGAMOE` | **`R_ctx = 170.25 req/s`** |
+| **Generation (`GEN`)** | `DEP16-mbs32-mnt4k-MEGAMOE` | `DEP16` (`16` GPUs) | `32` | `4,096` | `MEGAMOE` | `38.36–96.30 req/s` *(across `C`)* |
+
+Pairing the peak context request rate (`R_ctx = 170.25 req/s`) against the single-engine generation request rate (`R_gen`) at each of the `22` target decode concurrencies yields the continuous ratio `N_ctx / N_gen = R_gen / R_ctx` and the corresponding integer **`P:D` server ratio**:
+
+| Gen Concurrency (`C`) | Gen Req-Rate `R_gen` (`req/s`, `1D`) | `Ctx / Gen` Rate (`R_gen / 170.25`) | Target `P:D` Ratio |
+| ---: | ---: | ---: | :---: |
+| `118` | `38.36` | `0.225` | **`1:4`** |
+| `126` | `44.04` | `0.259` | **`1:3`** |
+| `138` | `44.33` | `0.260` | **`1:3`** |
+| `148` | `45.83` | `0.269` | **`1:3`** |
+| `151` | `45.78` | `0.269` | **`1:3`** |
+| `170` | `48.73` | `0.286` | **`1:3`** |
+| `174` | `53.34` | `0.313` | **`1:3`** |
+| `178` | `50.42` | `0.296` | **`1:3`** |
+| `182` | `55.19` | `0.324` | **`1:3`** |
+| `186` | `57.12` | `0.336` | `1:2` |
+| `190` | `56.54` | `0.332` | **`1:3`** |
+| `194` | `56.46` | `0.332` | **`1:3`** |
+| `198` | `58.82` | `0.345` | `1:2` |
+| `202` | `60.01` | `0.352` | `1:2` |
+| `204` | `60.19` | `0.354` | `1:2` |
+| `208` | `61.59` | `0.362` | `1:2` |
+| `212` | `61.68` | `0.362` | `1:2` |
+| `216` | `63.58` | `0.373` | `1:2` |
+| `220` | `64.31` | `0.378` | **`1:3`** |
+| `360` | `79.74` | `0.468` | `1:2` |
+| `396` | `88.40` | `0.519` | `1:1` |
+| `430` | `96.30` | `0.566` | `1:1` |
+
+Across the `22` target generation concurrencies:
+
+- **`50.0%` (`11 / 22` points)** map to **`1:3` (`1P3D`)**, spanning most of the lower-to-mid steady-state decode concurrency band (`C = 126–194` and `220`).
+- **`36.4%` (`8 / 22` points)** map to **`1:2` (`1P2D`)**, covering the upper steady-state focus band (`C = 186`, `198–216`, and `360`).
+- The remaining points map to **`1:1` (`1P1D`, `2 / 22 = 9.1%`)** at the highest startup-burst concurrencies (`396, 430`) and **`1:4` (`1P4D`, `1 / 22 = 4.5%`)** at `C = 118`.
+
 [^tps-vars]: Here `N_ctx` and `N_gen` are the numbers of Context (prefill) and Generation (decode) server instances deployed (e.g., `N_ctx = 1, N_gen = 2` in `1P2D`); `R_ctx` and `R_gen = T_gen / OSL` are the per-instance request throughput (`req/s`) measured in standalone `ctx-only` and `gen-only` sweeps; `T_gen = C / ITL` is the output token throughput (`tokens/s`) of **one** Generation server instance; and `g_ctx` and `g_gen` are the GPUs per Context and Generation server instance (`TP × PP` or `DEP` world size, e.g., `g_ctx = 32` for `DEP32` and `g_gen = 16` for `DEP16`, giving `N_ctx · g_ctx + N_gen · g_gen = 64` total GPUs). Dividing numerator and denominator by `N_gen` cancels the instance count and substitutes `N_ctx / N_gen = R_gen / R_ctx`.
