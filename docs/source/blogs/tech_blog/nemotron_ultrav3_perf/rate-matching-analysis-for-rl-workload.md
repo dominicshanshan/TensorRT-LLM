@@ -278,16 +278,16 @@ Across the `22` target generation concurrencies:
 
 ### End-to-End Rollout Optimization Progression
 
-Starting from the rate-matched **`1P2D`** baseline (`1×DEP32-mbs32-mnt8k-MEGAMOE` prefill + `2×DEP16-mbs32-mnt4k-MEGAMOE` decode on `64` GB200 GPUs), we iteratively optimize executor collectives, context scheduling, custom Modeling V2 kernels, decode parallelism, and speculative decoding across four rounds. Figure 11 ranks all `15` benchmarked configurations in descending order of Step 1 per-turn model call latency (`p50`):
+Starting from the rate-matched **`1P2D`** baseline (`1×DEP32-mbs32-mnt8k-MEGAMOE` prefill + `2×DEP16-mbs32-mnt4k-MEGAMOE` decode on `64` GB200 GPUs), we iteratively optimize executor collectives, context scheduling, custom Modeling V2 kernels, decode parallelism, and speculative decoding across four rounds. Figure 11 ranks all `15` benchmarked configurations in descending order of Step 1 per-turn model call `p50` (top solid bar), paired with the corresponding `p90` tail latency (bottom tinted bar):
 
 <div align="center">
 <figure>
-  <img src="../../media/nemotron_ultrav3_step1_model_call_time.jpg" alt="Horizontal bar chart ranking all 15 rollout configurations in descending order of Step 1 median model call time per turn (p50), dropping from 9.84 s (16.45 s mean) in the Gloo + fcfs baseline down to 4.36 s (6.36 s mean) with 1P1D Modeling V2 + MTP-Eagle k=5." width="960">
+  <img src="../../media/nemotron_ultrav3_step1_model_call_time.jpg" alt="Paired horizontal bar chart ranking all 15 rollout configurations in descending order of Step 1 per-turn model call time p50 (top solid bar) with p90 directly below (bottom tinted bar), dropping from 9.84 s p50 / 37.45 s p90 in the Gloo + fcfs baseline down to 4.36 s p50 (13.06 s p90) at MTP k=5 and 11.58 s p90 at MTP k=3." width="960">
 </figure>
 </div>
-<p align="center"><em>Figure 11: Step 1 per-turn model call time (`p50`, with `mean` in parentheses) across all `15` end-to-end rollout configurations in descending order (`512` trajectories, `~33k–35k` turns per run; `64` GB200 GPUs unless noted).</em></p>
+<p align="center"><em>Figure 11: Step 1 per-turn model call time (`p50` top bar, `p90` bottom bar, with `mean` in parentheses) across all `15` end-to-end rollout configurations in descending `p50` order (`512` trajectories, `~33k–35k` turns per run; `64` GB200 GPUs unless noted).</em></p>
 
-Across the four optimization rounds on `64` GPUs, median Step 1 turn latency drops from **`9.84 s` to `4.36 s` (`2.25×` faster)** and mean turn latency drops from **`16.45 s` to `6.36 s` (`2.59×` faster)** (`6.17 s` at `MTP k = 3`):
+Across the four optimization rounds on `64` GPUs, Step 1 turn latency drops from **`9.84 s` to `4.36 s` at `p50` (`2.25×` faster)**, **`37.45 s` to `11.58 s` at `p90` (`3.23×` faster at `MTP k = 3`, `13.06 s` / `2.87×` at `k = 5`)**, and **`16.45 s` to `6.36 s` in mean (`2.59×` faster, `6.17 s` at `k = 3`)**:
 
 1. **Round 1 — SM-Free NCCL Votes and Context Scheduling (`9.84 s → 6.75 s` `p50`):** Replacing Gloo TCP object-collective votes with SM-free CUDA/NCCL symmetric staging (`SM_RESERVE = 8`) eliminates multi-millisecond host-collective stalls beside persistent MegaMoE grids (`TPOT p50` `49.1 → 30.8 ms`, turn `p50` `9.84 → 7.09 s`), while `shortest_uncached_first` (`suf`) prioritizes short cached multi-turn prompts ahead of cold Turn-1 bursts (`6.75 s`).
 2. **Round 2 — SingleController and Modeling V2 Low-`M` Tuning (`6.94 s → 6.68 s` `p50`):** Enabling Nemotron-3 Ultra Modeling V2 with three low-`M` decode knobs (`MOE_FRONT_FIRST = 1`, `SPLITK_MAX_ROWS = 32`, `FI_SSU_MIN_ROWS = 8`) overlaps shared-expert projections, adds split-K GEMMs up to `32` rows, and switches Mamba2 state updates to FlashInfer from `8` rows (`-14%` steady-state `TPOT`).
